@@ -90,19 +90,10 @@ func routes(app cloud.Router, s *cloud.Service[state]) {
 	g.Get("/status", o.status)
 	g.Post("/runs", o.run)
 	g.Get("/runs", o.runs)
-
-	// Flat, typed, algebraic work queue — the ONE way to submit, list, inspect,
-	// and cancel async device/fleet jobs (reachable at /v1/flow/jobs and /v1/flows/jobs).
-	// Registered ahead of /:flow so static "jobs" is never captured as a flow id.
-	g.Get("/jobs", o.listFlowJobs,
-		zip.WithOperationID("listFlowJobs"), zip.WithTags("flow"))
-	g.Post("/jobs", o.enqueueFlowJob,
-		zip.WithStatus(http.StatusCreated),
-		zip.WithOperationID("enqueueFlowJob"), zip.WithTags("flow"))
-	g.Get("/jobs/:id", o.getFlowJob,
-		zip.WithOperationID("getFlowJob"), zip.WithTags("flow"))
-	g.Post("/jobs/:id/cancel", o.cancelFlowJob,
-		zip.WithOperationID("cancelFlowJob"), zip.WithTags("flow"))
+	g.Get("/runs/:id", o.getRun,
+		zip.WithOperationID("getFlowRun"), zip.WithTags("flow"))
+	g.Post("/runs/:id/cancel", o.cancelRun,
+		zip.WithOperationID("cancelFlowRun"), zip.WithTags("flow"))
 
 	g.Get("", o.flows)
 	g.Post("", o.flowCreate)
@@ -265,28 +256,42 @@ type flowObject struct {
 	ID string `json:"id"`
 }
 
-// flowRun starts one synchronous run: the flow's graph executes here, in Go,
-// and the run's trace comes back in the response. When Idempotency-Key, stage,
-// or approval fields are supplied, execution is durably persisted before
-// answering, with idempotent replay, single-stage uniqueness, and atomic
-// approval consumption.
+// flowRun starts one execution on the unified /v1/flows/runs (and /v1/flow/runs)
+// surface:
+//   - Pass `flow` (wf_...) to execute a saved hanzo.flow/v1 graph synchronously in Go
+//     (with optional Idempotency-Key, stage uniqueness, and server-side approval gates).
+//   - Omit `flow` and pass `type` (and optional `target` device id `dev_...` from
+//     GET /v1/devices) to enqueue a durable async execution onto the shared engine.
 type flowRun struct {
-	// Flow is the id of the flow to run.
+	// ID is an optional caller-chosen run id for idempotent async submission; re-submitting an existing id returns that run unchanged. Auto-minted as run_<hex> when omitted.
+	ID string `json:"id,omitempty"`
+	// Flow is the id of a saved flow (wf_...) to execute synchronously. Omit for an inline async device run.
 	Flow string `json:"flow,omitempty"`
 	// Workflow is an alias for Flow.
 	Workflow string `json:"workflow,omitempty"`
-	// Input is the run's input value, handed to the graph's trigger node.
-	Input string `json:"input"`
-	// Session groups runs into one conversation; one is minted when absent and
-	// returned in the response.
+	// Type is the handler to run for an inline async execution (e.g. "hanzod.run", "research.bench", "research.tick", "studio.render", "fn.run", "echo"). Sealed "eval.*" types are refused.
+	Type string `json:"type,omitempty"`
+	// Target optionally pins an async run to one linked device by its registry-issued device id (dev_... from GET /v1/devices). Omit or pass "any" to run on any eligible org device.
+	Target string `json:"target,omitempty"`
+	// Input is the run's input: a string for saved flow DAG runs, or any JSON object/value for async device runs.
+	Input flowRunInput `json:"input,omitempty"`
+	// Priority optionally selects an async priority lane from 1 (highest) to 4 (lowest); omit or pass 0 for the default lane.
+	Priority int `json:"priority,omitempty"`
+	// TimeoutSeconds bounds one async execution attempt in seconds (default 3600, max 14400).
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	// MaxAttempts is the maximum number of async claim attempts before permanent failure (default 1, max 10).
+	MaxAttempts int `json:"max_attempts,omitempty"`
+	// ReservationID authorizes an async run to execute on a device held under an active exclusive compute reservation owned by the caller.
+	ReservationID string `json:"reservation_id,omitempty"`
+	// WhenIdleOnly refuses async submission with 409 Conflict when the target device (or any device on the shared lane) holds an active exclusive reservation.
+	WhenIdleOnly bool `json:"when_idle_only,omitempty"`
+	// Session groups saved flow runs into one conversation; one is minted when absent and returned in the response.
 	Session string `json:"session,omitempty"`
-	// Tweaks override node fields for this run only, verbatim.
+	// Tweaks override node fields for this saved flow run only, verbatim.
 	Tweaks json.RawMessage `json:"tweaks,omitempty"`
-	// OrgID optionally echoes the caller's org; tenant comes strictly from the
-	// validated principal and a mismatch is refused with 403.
+	// OrgID optionally echoes the caller's org; tenant comes strictly from the validated principal and a mismatch is refused with 403.
 	OrgID string `json:"org_id,omitempty"`
-	// Stage names the durable flow stage; at most one active or completed
-	// run is permitted per (org, flow, stage).
+	// Stage names the durable flow stage; at most one active or completed run is permitted per (org, flow, stage).
 	Stage string `json:"stage,omitempty"`
 	// OpportunityID optionally links this run to a CRM opportunity for durable reconciliation.
 	OpportunityID string `json:"opportunity_id,omitempty"`
@@ -341,18 +346,27 @@ type flowTriggerRun struct {
 	FlowIdempotencyKey string `json:"flow_idempotency_key,omitempty"`
 }
 
-// flowRuns reads the recorded runs of one flow — what ran, when, and each
-// step's result.
+// flowRuns reads recorded executions on /v1/flows/runs (and /v1/flow/runs).
+// Pass `flow` (wf_...) to read a saved flow's runs, or omit `flow` to list all
+// durable async device runs in the caller's org with optional filters.
 type flowRuns struct {
-	// Flow is the id of the flow whose run records to read. It rides the query string.
+	// Flow is the id of a saved flow (wf_...) whose run records to read. Omit to list org-wide async runs.
 	Flow string `json:"flow,omitempty"`
 	// Workflow is an alias for Flow on the query string.
 	Workflow string `json:"workflow,omitempty"`
-	// OpportunityID optionally filters durable runs to one opportunity (exact match).
+	// Status narrows org-wide async runs to one closed lifecycle state: queued, running, stalled, completed, failed, or canceled.
+	Status string `json:"status,omitempty"`
+	// Target narrows org-wide async runs to one linked device id (dev_...), or "any" for untargeted shared-lane runs.
+	Target string `json:"target,omitempty"`
+	// Type narrows org-wide async runs to one handler type (e.g. "hanzod.run", "research.bench").
+	Type string `json:"type,omitempty"`
+	// Limit caps how many org-wide async runs to return (default 100, max 500).
+	Limit int `json:"limit,omitempty"`
+	// OpportunityID optionally filters durable saved-flow runs to one opportunity (exact match).
 	OpportunityID string `json:"opportunity_id,omitempty"`
-	// IdempotencyKey optionally filters durable runs to one exact idempotency key.
+	// IdempotencyKey optionally filters durable saved-flow runs to one exact idempotency key.
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
-	// Stage optionally filters durable runs to one exact stage name.
+	// Stage optionally filters durable saved-flow runs to one exact stage name.
 	Stage string `json:"stage,omitempty"`
 }
 
@@ -622,7 +636,7 @@ func (o ops) flowRunByID(ctx context.Context, in *flowTriggerRun) (*flowResult, 
 	return o.runGatedOrDurable(ctx, &flowRun{
 		Flow:               in.Flow,
 		Workflow:           in.Flow,
-		Input:              in.Input,
+		Input:              flowRunInputString(in.Input),
 		Session:            in.Session,
 		Tweaks:             in.Tweaks,
 		OrgID:              in.OrgID,
@@ -638,13 +652,18 @@ func (o ops) flowRunByID(ctx context.Context, in *flowTriggerRun) (*flowResult, 
 	})
 }
 
-// Run executes one of the caller's flows synchronously: the graph runs here,
-// in Go, and the response carries the run's session, every step's status and
-// the outputs. A step that fails reports its own error. Runs are bounded by a
-// five-minute ceiling.
+// Run executes work on the unified /v1/flow/runs (and /v1/flows/runs) surface:
+//   - When `flow` (wf_...) is present, runs that saved hanzo.flow/v1 graph
+//     synchronously in Go and returns its trace.
+//   - When `flow` is omitted and `type` (or async target/options) is present,
+//     enqueues a durable async run onto the shared engine for any eligible org
+//     device or a pinned `target` (`dev_...` from `GET /v1/devices`).
 //
-// Example: {"flow": "wf_3f7a…", "input": "summarize today's tickets"}
+// Example: {"type": "hanzod.run", "target": "dev_0123456789abcdef0123456789abcdef", "input": {"command": ["echo", "ok"]}}
 func (o ops) run(ctx context.Context, in *flowRun) (*flowResult, error) {
+	if strings.TrimSpace(in.Flow) == "" && strings.TrimSpace(in.Workflow) == "" && isAsyncFlowRunRequest(in) {
+		return o.enqueueAsyncRun(ctx, in)
+	}
 	return o.runGatedOrDurable(ctx, in)
 }
 
@@ -679,11 +698,15 @@ func (o ops) executeOwned(ctx context.Context, org, id string, raw json.RawMessa
 	return &flowResult{raw: encoded}, nil
 }
 
-// Runs reads one flow's recorded runs: the durable stage, scheduled, and
-// idempotent runs from the org's store, then the recent traces held in memory.
-// Ownership is verified first — run records never cross the org boundary.
+// Runs lists recorded executions on /v1/flow/runs (and /v1/flows/runs):
+//   - Pass `?flow=wf_...` to read one saved flow's durable ledger rows and recent traces.
+//   - Omit `flow` to list all durable async runs in the caller's org (optionally narrowed
+//     by closed `status`, `target` device id or `"any"`, `type`, and `limit`).
 func (o ops) runs(ctx context.Context, in *flowRuns) (*flowResult, error) {
 	targetID := cmp.Or(strings.TrimSpace(in.Flow), strings.TrimSpace(in.Workflow))
+	if targetID == "" {
+		return o.listAsyncRuns(ctx, in)
+	}
 	org, w, err := o.load(ctx, targetID)
 	if err != nil {
 		return nil, err

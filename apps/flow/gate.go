@@ -275,7 +275,7 @@ func ComputeExecutionDigest(
 	}
 	normTweaks := canonicalJSONBestEffort(tweaks)
 	return flowRunPayloadDigest(workflowID, pol, derivedOp, &flowRun{
-		Input:         input,
+		Input:         flowRunInputString(input),
 		Session:       strings.TrimSpace(session),
 		Tweaks:        normTweaks,
 		Stage:         strings.TrimSpace(stage),
@@ -317,7 +317,7 @@ func flowRunPayloadDigest(workflowID string, pol workflowApprovalPolicy, derived
 	}{
 		Workflow:        workflowID,
 		WorkflowVersion: pol.versionDigest,
-		Input:           in.Input,
+		Input:           in.Input.String(),
 		Session:         in.Session,
 		Tweaks:          in.Tweaks,
 		Stage:           stage,

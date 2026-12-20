@@ -141,7 +141,7 @@ func ExecuteFlowDAGActivity(ctx context.Context, in FlowDAGInput) (FlowDAGResult
 	trace, runErr := o.executeUnified(runCtx, org, w.ID, g, compiled, &flowRun{
 		Flow:     w.ID,
 		Workflow: w.ID,
-		Input:    in.Input,
+		Input:    flowRunInputString(in.Input),
 	})
 	o.s.State.runs.record(org, w.ID, trace)
 

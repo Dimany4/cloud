@@ -249,10 +249,10 @@ func TestNoAliasIsPublished(t *testing.T) {
 func TestFlowSingularNormalizesToFlows(t *testing.T) {
 	for in, want := range map[string]string{
 		"/v1/flow":                 "/v1/flows",
-		"/v1/flow/jobs":            "/v1/flows/jobs",
-		"/v1/flow/jobs/job_123":    "/v1/flows/jobs/job_123",
+		"/v1/flow/runs":            "/v1/flows/runs",
+		"/v1/flow/runs/run_123":    "/v1/flows/runs/run_123",
 		"/v1/flow/status":          "/v1/flows/status",
-		"/v1/flows/jobs":           "/v1/flows/jobs",
+		"/v1/flows/runs":           "/v1/flows/runs",
 		"/v1/fleet/reservations":   "/v1/compute/fleet/reservations",
 	} {
 		if got := Normalize(in); got != want {

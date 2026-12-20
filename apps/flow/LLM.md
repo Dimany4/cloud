@@ -1,69 +1,49 @@
-# apps/flow — Hanzo Flow on /v1/flows
+# apps/flow — Hanzo Flow on /v1/flows (aliased at /v1/flow)
 
-Hanzo Flow is the visual AI workflow product. This package is all of it on the
-server: flow storage, the graph engine, durable hanzoai/tasks scheduling, the
-approval gate, billing and the unified projection (OpenAPI, MCP tool, CLI
-command, SDK method — all from the eleven typed ops). Nothing is relayed to
-another service.
+Hanzo Flow is the **one unified work execution plane** across Hanzo Cloud — covering both
+reusable `hanzo.flow/v1` DAG templates and durable async device/fleet runs over the single
+shared `hanzoai/tasks` engine.
 
-## The served slice (11 typed ops, 0 untyped)
+## The Three Orthogonal Nouns
+
+| Noun | Address | Responsibility |
+|---|---|---|
+| **Devices** | `/v1/devices` | Link, list, inspect, and revoke machines (immutable `dev_…` IDs; never mutable hostnames). |
+| **Flows & Runs** | `/v1/flow` (`/v1/flows`) | Saved DAG definitions + **all executions** at `/v1/flow/runs` (sync DAG runs and async device runs). |
+| **Compute** | `/v1/compute` | Machines, GPUs, clusters, and exclusive timeboxed leases (`/v1/compute/reservations`). |
+
+## The served slice (13 typed ops, 0 untyped)
+
+Both `/v1/flows/*` (canonical) and `/v1/flow/*` (singular alias via `manifest/number.go`) route here.
 
 | op | what it does |
 |---|---|
-| GET /v1/flows/status | engine + schema, whether the org's store and shared scheduler opened |
-| GET /v1/flows | one page of the org's flows, newest first |
-| POST /v1/flows | mint `wf_…`, store name/description/graph/enabled/schedule; arm if enabled |
-| GET /v1/flows/{flow} | the record, graph included |
-| PATCH /v1/flows/{flow} | name, description, graph, locked, enabled, schedule; moves `updated_at` & syncs schedule |
-| DELETE /v1/flows/{flow} | disarm durable schedule and delete the flow, its runs and its idempotency claims |
-| POST /v1/flows/{flow}/enable | enable flow and arm durable hanzoai/tasks schedule if a schedule trigger is present |
-| POST /v1/flows/{flow}/disable | disable flow and disarm any durable hanzoai/tasks schedule |
-| POST /v1/flows/{flow}/run | run the addressed flow's graph synchronously; protected runs through gate.go |
-| POST /v1/flows/runs | run the graph in dag.go; protected runs through gate.go |
-| GET /v1/flows/runs?flow= | durable ledger rows + the recent in-memory traces |
+| `GET /v1/flow/status` | engine + schema, whether the org's store and shared scheduler opened |
+| `GET /v1/flow` | one page of the org's saved flows, newest first |
+| `POST /v1/flow` | mint `wf_…`, store name/description/graph/enabled/schedule; arm if enabled |
+| `GET /v1/flow/{flow}` | the flow record, graph included |
+| `PATCH /v1/flow/{flow}` | name, description, graph, locked, enabled, schedule; moves `updated_at` & syncs schedule |
+| `DELETE /v1/flow/{flow}` | disarm durable schedule and delete the flow, its runs and its idempotency claims |
+| `POST /v1/flow/{flow}/enable` | enable flow and arm durable `hanzoai/tasks` schedule if a schedule trigger is present |
+| `POST /v1/flow/{flow}/disable` | disable flow and disarm any durable `hanzoai/tasks` schedule |
+| `POST /v1/flow/{flow}/run` | execute the addressed saved flow synchronously; protected runs go through `gate.go` |
+| `POST /v1/flow/runs` | **unified execution door:** pass `flow` (`wf_…`) for a sync DAG run, or `{type, target?, input, priority?, reservation_id?, when_idle_only?}` for a durable async device run |
+| `GET /v1/flow/runs` | pass `?flow=wf_…` for a saved flow's run history, or omit `flow` to list org-wide async runs (`?status=`, `?target=`, `?type=`, `?limit=`) |
+| `GET /v1/flow/runs/{id}` | inspect one durable run (closed status `queued\|running\|stalled\|completed\|failed\|canceled`, target, worker, failure cause, and result; redacts sealed `eval.*` results) |
+| `POST /v1/flow/runs/{id}/cancel` | cancel a queued or running execution by id |
 
-A workflow's `data` must be a `hanzo.flow/v1` document (`checkGraph`); any other
-schema is a 400 at save time. Shape beyond the schema — cycles, node and edge
-limits — is judged when the graph runs, so an unfinished canvas can be saved.
+## Async Runs & Single Durable Engine
 
-## Tenancy and auth
+Async runs submitted to `POST /v1/flow/runs` never create a second queue or store. They
+delegate over the internal ZAP plane to:
+- `devices` (`DevicesHosts`) — verifies `target` is an active registry-issued `dev_…` owned by the org (raw hostnames are refused `400`).
+- `compute` (`ComputeReservationCheck`) — enforces active exclusive machine reservations (`409 Conflict` + `Retry-After` unless authorized by `reservation_id`).
+- `workflow` (`WorkflowEnqueue`, `WorkflowActivities`, `WorkflowActivity`, `WorkflowCancel`) — persists and dispatches through the one embedded `hanzoai/tasks` engine.
 
-The org comes from the validated principal (principal.Acting), never an In
-field. Each org has its own store (`cloud.OrgStore`, `flowStoreSubsystem`),
-holding `flow_workflows`, `flow_runs` and `flow_idempotency`. `load` is the one
-ownership gate: id shape (`idRE`), then the org's store; a foreign or unknown
-id is the same 404. `owned` is `load` for the run path and returns the record's
-JSON — the bytes the approval digest and the executor both read.
+Sealed `eval.*` types cannot be submitted directly (`422`) and their results are redacted on `GET /v1/flow/runs/{id}`.
 
-A step that calls a platform service carries the caller's own Hanzo IAM bearer
-and the validated `X-Org-Id`; a step that calls a tenant URL goes through
-hanzoai/outbound and carries no credential. There is no service credential in
-this package and nothing to fall back to.
+## Tenancy, Protected Runs, and Tests
 
-## Protected runs
-
-A workflow whose definition declares `requires_approval` or any `gated_stages`
-is protected as a whole: every run consumes one apps/auto approval (gate.go),
-bound to the server's digest of exactly what executes — the workflow record,
-input, session, canonical tweaks (numbers kept as written), stage, the
-server-derived action, target and object. The receipt is persisted on the
-reserved `flow_runs` row before the first step. Idempotency claims are
-(org, key) bound to subject + workflow + stage + digest and the minted run id;
-replay by another subject is refused. An edit to the workflow moves
-`updated_at`, which is part of the version digest, so approvals granted on the
-previous version no longer bind.
-
-## Tests
-
-- typed_wire_test.go — every route typed, the refusal ledger, 401 without a
-  principal, org scoping across the full loop, the graph schema gate, the id
-  shape gate, status.
-- dag_test.go — the engine: topological execution, cycles, SSRF refusal,
-  platform calls, condition operators, org isolation, races, notify and base
-  steps.
-- approval_security_test.go, durability_test.go — whole-graph approval,
-  digest binding, idempotent replay, stage uniqueness, crash recovery, restart.
-  Executions are counted by an external `http` step hitting a test server
-  (`counter`), so a replay that executes nothing is measured as zero.
-
-Run: `CGO_ENABLED=0 go test -tags "sqlite_fts5 sqlite_math_functions" ./apps/flow/`.
+- Org identity comes strictly from the validated principal (`principal.Acting`), never caller input.
+- Saved workflows require `data.schema == "hanzo.flow/v1"` (`checkGraph`) and honor whole-graph server-side approvals (`gate.go`) + durable idempotency.
+- Run tests: `CGO_ENABLED=0 go test -tags "sqlite_fts5 sqlite_math_functions" ./apps/flow/`.

@@ -455,7 +455,8 @@ func (o ops) executeUnified(ctx context.Context, org, workflowID string, g *dagG
 	user, project, bearer := callerAuth(ctx)
 
 	var payload any
-	trimmedIn := strings.TrimSpace(in.Input)
+	inputText := in.Input.String()
+	trimmedIn := strings.TrimSpace(inputText)
 	if trimmedIn != "" && (trimmedIn[0] == '{' || trimmedIn[0] == '[') {
 		var parsed any
 		if json.Unmarshal([]byte(trimmedIn), &parsed) == nil {
@@ -482,12 +483,12 @@ func (o ops) executeUnified(ctx context.Context, org, workflowID string, g *dagG
 		workflow:  workflowID,
 		sessionID: sessionID,
 		runID:     runID,
-		input:     in.Input,
+		input:     inputText,
 		payload:   payload,
 		tweaks:    tweaks,
 		vars:      vars,
 		outputs:   make(map[string]any, len(compiled.order)),
-		lastText:  in.Input,
+		lastText:  inputText,
 	}
 
 	// Track which directed edges are active after branch/condition routing.
