@@ -238,9 +238,11 @@ func TestS3BackupInProcess(t *testing.T) {
 	t.Cleanup(func() { openBackupStore = oldStore })
 
 	ctx := context.Background()
+	_ = store.Ensure(ctx, "uploads")
+	_, _ = store.Put(ctx, "uploads", "blobs/abc", strings.NewReader("payload-123"), 11, object.Put{})
+	_, _ = store.Put(ctx, "uploads", ".uploads/tmp", strings.NewReader("skip-me"), 7, object.Put{})
 	_ = store.Ensure(ctx, "git")
-	_, _ = store.Put(ctx, "git", "blobs/abc", strings.NewReader("payload-123"), 11, object.Put{})
-	_, _ = store.Put(ctx, "git", ".uploads/tmp", strings.NewReader("skip-me"), 7, object.Put{})
+	_, _ = store.Put(ctx, "git", "objects/pack", strings.NewReader("owned-by-git-backup"), 19, object.Put{})
 	_ = store.Ensure(ctx, "buildcache")
 	_, _ = store.Put(ctx, "buildcache", "layer", strings.NewReader("cache"), 5, object.Put{})
 

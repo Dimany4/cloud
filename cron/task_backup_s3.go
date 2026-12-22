@@ -38,6 +38,7 @@ var defaultS3SkipBuckets = []string{
 	"hanzo-backup",
 	"cloud-backup",
 	"buildcache",
+	"git",
 }
 
 func (p *s3BackupParams) withDefaults() {
