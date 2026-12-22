@@ -244,8 +244,8 @@ func (tc *tellerConn) transport(ctx context.Context, kms secret.Store) (doer, er
 }
 
 // buildTellerClient assembles the mutually-authenticated TLS client Teller requires: our
-// client certificate proves the app's identity, TLS 1.2 is the floor, and a finite timeout
-// means a stalled bank never hangs the sync loop.
+// client certificate proves the app's identity, strict PQ TLS 1.3 is enforced unconditionally,
+// and a finite timeout means a stalled bank never hangs the sync loop.
 func buildTellerClient(certPEM, keyPEM []byte) (doer, error) {
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
@@ -253,8 +253,10 @@ func buildTellerClient(certPEM, keyPEM []byte) (doer, error) {
 	}
 	return egress.ClientWithTransport(30*time.Second, func(tr *http.Transport) {
 		tr.TLSClientConfig = &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
+			Certificates:     []tls.Certificate{cert},
+			MinVersion:       tls.VersionTLS13,
+			MaxVersion:       tls.VersionTLS13,
+			CurvePreferences: []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768},
 		}
 	}), nil
 }
