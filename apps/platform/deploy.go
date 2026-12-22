@@ -337,8 +337,9 @@ func failDeploymentCtx(s *cloud.Service[state], ctx context.Context, d *Deployme
 
 // deployErrStatus maps a cluster/build error to an honest HTTP status. A tenant
 // whose build queue is full is 429 (retryable client condition, MED-3); a
-// brand-new tenant whose operator RBAC has not yet landed is 503 (retryable,
-// self-heals on the operator's next reconcile — waitForTenantRBAC); an invalid
+// brand-new tenant whose operator RBAC has not yet landed or a cluster-side
+// customer build hold (ValidatingAdmissionPolicy 'tenant-build-hold') is 503
+// (temporarily unavailable rather than a broken upstream gateway); an invalid
 // build input is 400 (client must fix repo.url/dockerfile/ref, CRIT-1);
 // RBAC/forbidden and other cluster errors surface as 502 (the cloud SA needs a
 // grant or the cluster is unhappy).
@@ -349,6 +350,8 @@ func deployErrStatus(err error) int {
 	case errors.Is(err, errBuildQueueFull):
 		return http.StatusTooManyRequests
 	case errors.Is(err, errTenantProvisioning):
+		return http.StatusServiceUnavailable
+	case strings.Contains(err.Error(), "tenant-build-hold"):
 		return http.StatusServiceUnavailable
 	case strings.Contains(err.Error(), "invalid build input"):
 		return http.StatusBadRequest

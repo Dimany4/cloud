@@ -257,3 +257,18 @@ func TestTenantRBACProbeRequiresCreateNotClusterRead(t *testing.T) {
 		t.Fatalf("waitForTenantRBAC must succeed once 'create' is allowed: %v", err)
 	}
 }
+
+// TestDeployErrStatusBuildHoldIs503 guards against hanzo-inc/cloud#1494:
+// ValidatingAdmissionPolicy 'tenant-build-hold' is an intentional cluster-side
+// hold on customer builds (not a broken upstream gateway) and must map to 503
+// Service Unavailable, while other admission/RBAC failures remain 502.
+func TestDeployErrStatusBuildHoldIs503(t *testing.T) {
+	holdErr := errors.New(`jobs.batch "pf-runner-iqncfxalinq8" is forbidden: ValidatingAdmissionPolicy 'tenant-build-hold' with binding 'tenant-build-hold' denied request: customer builds are on hold until they run in visor; estate builds are unaffected`)
+	if got := deployErrStatus(holdErr); got != http.StatusServiceUnavailable {
+		t.Fatalf("deployErrStatus(tenant-build-hold) = %d, want 503", got)
+	}
+	otherAdmissionErr := errors.New(`jobs.batch "pf-runner-1" is forbidden: ValidatingAdmissionPolicy 'hanzo-build-pod-guardrails' denied request`)
+	if got := deployErrStatus(otherAdmissionErr); got != http.StatusBadGateway {
+		t.Fatalf("deployErrStatus(other ValidatingAdmissionPolicy) = %d, want 502", got)
+	}
+}
