@@ -395,6 +395,9 @@ type fleetBoard struct {
 	// Units is the union across sources — agent run-targets, BYO workers, BYO
 	// clusters and Visor machines — each row naming the source it came from.
 	Units []fleetUnit `json:"units"`
+	// Degraded identifies unavailable sources. Queue counts for BYO workers
+	// are unknown when the queue is listed here.
+	Degraded []sourceFailure `json:"degraded,omitempty"`
 }
 
 // listFleet returns every compute unit the caller's org has, from every source, each
@@ -441,12 +444,12 @@ func (o ops) listFleet(ctx context.Context, _ *cloud.Unit) (*fleetBoard, error) 
 		}
 	}
 
-	// Overlay the org's gpu-jobs queue depth onto its BYO GPU units: Queued (waiting
-	// on this GPU's lane) + Running (renders it is executing now). Only BYO units
-	// carry a render queue; an agent unit's Running stays its session load. Fail-soft:
-	// gpuJobs is nil on an unavailable engine, so counts is empty and nothing is
-	// touched — the board never breaks because the queue read did.
-	counts := gpuJobCounts(gpuJobs(ctx, org))
+	// Queue depth applies only to BYO workers. Agent load comes from sessions.
+	jobs, err := o.gpuJobs(ctx, org)
+	if err != nil {
+		return &fleetBoard{Units: units, Degraded: queueDown()}, nil
+	}
+	counts := gpuJobCounts(jobs)
 	for i := range units {
 		if units[i].Source != samples.SourceBYO {
 			continue

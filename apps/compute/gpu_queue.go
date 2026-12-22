@@ -257,28 +257,48 @@ const (
 	activityPageSize = 10000
 	maxActivityPages = 50
 	maxTerminalJobs  = 50
+	queueUnavailable = "GPU queue unavailable"
 )
 
-func allActivitiesForOrg(ctx context.Context, org, ns string) []tasks.StandaloneActivity {
+// An empty page may have a successor because workflow filters rows for the
+// caller after paging. Only an empty cursor proves the read is complete.
+func allActivitiesForOrg(ctx context.Context, org, ns string) ([]tasks.StandaloneActivity, error) {
 	var out []tasks.StandaloneActivity
+	seen := map[string]bool{}
 	cursor := ""
 	for range maxActivityPages {
 		page, err := workflow.WorkflowActivities(asCaller(ctx, org),
 			&client.ActivitiesIn{Namespace: ns, Cursor: cursor, Size: activityPageSize})
-		if err != nil || page == nil {
-			return out
+		if err != nil {
+			return nil, err
+		}
+		if page == nil {
+			return nil, errors.New("missing activities page")
 		}
 		var rows []tasks.StandaloneActivity
 		if err := json.Unmarshal(page.Rows, &rows); err != nil {
-			return out
+			return nil, err
+		}
+		for i := range rows {
+			if rows[i].Execution.WorkflowId == "" || rows[i].Status == "" {
+				return nil, errors.New("incomplete activity")
+			}
 		}
 		out = append(out, rows...)
-		if page.Next == "" || len(rows) == 0 {
-			break
-		}
 		cursor = page.Next
+		if cursor == "" {
+			return out, nil
+		}
+		if seen[cursor] {
+			return nil, errors.New("repeated activities cursor")
+		}
+		seen[cursor] = true
 	}
-	return out
+	return nil, errors.New("activities page limit exceeded")
+}
+
+func queueDown() []sourceFailure {
+	return []sourceFailure{{Source: "queue", Reason: queueUnavailable}}
 }
 
 func leaseElapsed(leaseExpiry string, now time.Time) bool {
@@ -327,12 +347,17 @@ func isTerminalJob(status string) bool {
 // gpuJobs reads the org's ENTIRE GPU queue across canonical "gpu" and legacy
 // rolling-upgrade "gpu-jobs" (deduplicated with canonical winning), ordered
 // most-recent-first with every live job kept and terminal history bounded.
-func gpuJobs(ctx context.Context, org string) []gpuJob {
+func (o ops) gpuJobs(ctx context.Context, org string) ([]gpuJob, error) {
 	now := time.Now().UTC()
 	seen := map[string]struct{}{}
 	all := make([]gpuJob, 0)
 	for _, ns := range []string{gpuNamespace, legacyGPUNamespace} {
-		for _, a := range allActivitiesForOrg(ctx, org, ns) {
+		rows, err := allActivitiesForOrg(ctx, org, ns)
+		if err != nil {
+			o.Log.Warn(queueUnavailable, "org", org, "namespace", ns, "err", terse(err))
+			return nil, err
+		}
+		for _, a := range rows {
 			key := a.Execution.WorkflowId + "\x00" + a.Execution.RunId
 			if _, dup := seen[key]; dup {
 				continue
@@ -343,7 +368,7 @@ func gpuJobs(ctx context.Context, org string) []gpuJob {
 			all = append(all, j)
 		}
 	}
-	return orderAndBoundJobs(all)
+	return orderAndBoundJobs(all), nil
 }
 
 func orderAndBoundJobs(all []gpuJob) []gpuJob {
@@ -682,6 +707,7 @@ func isNotFoundErr(err error) bool {
 
 // listGPUQueue returns the caller org's unified GPU queue across canonical "gpu"
 // and legacy rolling-upgrade "gpu-jobs", filterable by ?gpu=, ?device_id=, and ?status=.
+// Returns 503 if either namespace cannot be read in full.
 //
 // Response: {"jobs":[{"id":"job-1","runId":"job-1","namespace":"gpu","type":"research.bench","status":"queued","gpu":"dev_0123456789abcdef0123456789abcdef"}]}
 func (o ops) listGPUQueue(ctx context.Context, in *gpuQueueFilter) (*jobList, error) {
@@ -694,7 +720,11 @@ func (o ops) listGPUQueue(ctx context.Context, in *gpuQueueFilter) (*jobList, er
 		gpuSel = cmp.Or(strings.TrimSpace(in.GPU), strings.TrimSpace(in.DeviceID))
 		statusSel = in.Status
 	}
-	jobs := filterGPUJobs(gpuJobs(ctx, org), gpuSel, statusSel)
+	jobs, err := o.gpuJobs(ctx, org)
+	if err != nil {
+		return nil, zip.Errorf(http.StatusServiceUnavailable, queueUnavailable)
+	}
+	jobs = filterGPUJobs(jobs, gpuSel, statusSel)
 	if in != nil && strings.TrimSpace(in.GPU) != "" && strings.TrimSpace(in.DeviceID) != "" {
 		jobs = filterGPUJobs(jobs, in.DeviceID, "")
 	}

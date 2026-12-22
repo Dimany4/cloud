@@ -65,6 +65,11 @@ type mockWorkflowPeer struct {
 
 func startMockWorkflowPeer(t *testing.T) *mockWorkflowPeer {
 	t.Helper()
+	return startWorkflowPages(t, nil)
+}
+
+func workflowSocket(t *testing.T) {
+	t.Helper()
 	sockDir, err := os.MkdirTemp("", "gpuswf")
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +78,11 @@ func startMockWorkflowPeer(t *testing.T) *mockWorkflowPeer {
 	t.Setenv("ZIP_RUNTIME_DIR", sockDir)
 	plane.Unbind()
 	t.Cleanup(plane.Unbind)
+}
+
+func startWorkflowPages(t *testing.T, list func(*client.ActivitiesIn) (*client.Activities, error)) *mockWorkflowPeer {
+	t.Helper()
+	workflowSocket(t)
 
 	m := &mockWorkflowPeer{
 		jobs: map[string]map[string]map[string]tasks.StandaloneActivity{},
@@ -80,6 +90,9 @@ func startMockWorkflowPeer(t *testing.T) *mockWorkflowPeer {
 
 	peer := zip.New(zip.Config{Logger: luxlog.New("test")})
 	peer.Post("/workflow/activities", func(ctx context.Context, in *client.ActivitiesIn) (*client.Activities, error) {
+		if list != nil {
+			return list(in)
+		}
 		org := cloud.Who(ctx).Org
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -309,6 +322,9 @@ func TestListAndFilterMultiGPUDevices(t *testing.T) {
 	if err := json.Unmarshal(body, &all); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
+	if bytes.Contains(body, []byte(`"degraded"`)) {
+		t.Fatalf("healthy inventory reported as degraded: %s", body)
+	}
 	if len(all.GPUs) != 8 {
 		t.Fatalf("want 8 GPUs (4 multi + 1 legacy + 0 cpu + 1 offline + 2 cloud), got %d: %+v", len(all.GPUs), all.GPUs)
 	}
@@ -401,6 +417,142 @@ func TestListAndFilterMultiGPUDevices(t *testing.T) {
 	// 7. Cross-org caller gets 404 on acme's GPU detail.
 	if code, _ := doGPUAs(t, app, http.MethodGet, "/v1/gpus/"+multiGPUDevID+":2", "other", "u-eve", nil); code != http.StatusNotFound {
 		t.Fatalf("cross-org GET /v1/gpus/:id want 404, got %d", code)
+	}
+}
+
+func TestGPUQueuePages(t *testing.T) {
+	// Workflow filters rows by access after paging, so even an empty page can
+	// have a successor. A duplicate in the old namespace must lose to gpu.
+	startWorkflowPages(t, func(in *client.ActivitiesIn) (*client.Activities, error) {
+		if in.Cursor == "" {
+			return &client.Activities{Rows: []byte("[]"), Next: "more"}, nil
+		}
+		if in.Cursor != "more" {
+			return nil, zip.ErrBadRequest("unexpected cursor")
+		}
+		rows := []tasks.StandaloneActivity{{
+			Execution: tasks.ExecutionRef{WorkflowId: "same", RunId: "one"},
+			Status:    "ACTIVITY_TASK_STATE_SCHEDULED",
+		}}
+		if in.Namespace == legacyGPUNamespace {
+			rows = append(rows, tasks.StandaloneActivity{
+				Execution: tasks.ExecutionRef{WorkflowId: "old", RunId: "one"},
+				Status:    "ACTIVITY_TASK_STATE_STARTED",
+			})
+		}
+		raw, err := json.Marshal(rows)
+		return &client.Activities{Rows: raw}, err
+	})
+	app := mountApp(t, &fakeVisor{})
+	for _, path := range []string{"/v1/gpus/queue", "/v1/compute/fleet/jobs"} {
+		code, body := do(t, app, http.MethodGet, path, "acme", nil)
+		var got jobList
+		if code != http.StatusOK || json.Unmarshal(body, &got) != nil || len(got.Jobs) != 2 ||
+			got.Jobs[0].ID != "same" || got.Jobs[0].Namespace != gpuNamespace ||
+			got.Jobs[1].ID != "old" || got.Jobs[1].Namespace != legacyGPUNamespace {
+			t.Errorf("%s lost or duplicated a visible job: %d %s", path, code, body)
+		}
+	}
+}
+
+func TestGPUQueueIncomplete(t *testing.T) {
+	for _, tc := range []struct{ name, ns, cursor string }{
+		{"missing engine", gpuNamespace, ""},
+		{"legacy failure", legacyGPUNamespace, ""},
+		{"second page", gpuNamespace, "more"},
+		{"malformed page", legacyGPUNamespace, "more"},
+		{"invalid row", gpuNamespace, "more"},
+		{"cursor cycle", gpuNamespace, "more"},
+		{"page limit", legacyGPUNamespace, "more"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			startWorkflowPages(t, func(in *client.ActivitiesIn) (*client.Activities, error) {
+				page := &client.Activities{Rows: []byte(`[{"execution":{"workflowId":"partial"},"status":"ACTIVITY_TASK_STATE_SCHEDULED"}]`)}
+				if in.Namespace != tc.ns {
+					return page, nil
+				}
+				if in.Cursor == "" && tc.cursor != "" {
+					page.Next = tc.cursor
+					return page, nil
+				}
+				switch tc.name {
+				case "malformed page":
+					page.Rows = []byte("{")
+				case "invalid row":
+					page.Rows = []byte("[{}]")
+				case "cursor cycle":
+					page.Next = in.Cursor
+				case "page limit":
+					page.Next = in.Cursor + "x"
+				default:
+					return nil, zip.ErrInternal("private backend detail")
+				}
+				return page, nil
+			})
+			app := mountApp(t, &fakeVisor{})
+			for _, path := range []string{"/v1/gpus/queue", "/v1/compute/fleet/jobs"} {
+				code, body := do(t, app, http.MethodGet, path, "acme", nil)
+				if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "queue unavailable") ||
+					bytes.Contains(body, []byte("private backend detail")) || bytes.Contains(body, []byte(`"jobs"`)) {
+					t.Errorf("%s must reject incomplete results: %d %s", path, code, body)
+				}
+			}
+		})
+	}
+}
+
+func TestGPUInventoryWithoutQueue(t *testing.T) {
+	startWorkflowPages(t, func(in *client.ActivitiesIn) (*client.Activities, error) {
+		switch in.Namespace {
+		case legacyGPUNamespace:
+			return nil, zip.ErrInternal("private backend detail")
+		case fleetNamespace:
+			raw, err := json.Marshal([]tasks.StandaloneActivity{{
+				Execution:         tasks.ExecutionRef{WorkflowId: "node"},
+				Status:            "ACTIVITY_TASK_STATE_SCHEDULED",
+				LastHeartbeatTime: time.Now().UTC().Format(time.RFC3339),
+				Input:             fleetRegistration{Hostname: "node", Busy: true, GPUs: []byoGPU{{Name: "GPU"}}},
+			}})
+			return &client.Activities{Rows: raw}, err
+		}
+		return &client.Activities{Rows: []byte("[]")}, nil
+	})
+	stubOrgDevices(t, map[string][]client.HostDevice{"acme": {
+		{ID: multiGPUDevID, State: "online", Accelerator: "GPU"},
+		{ID: offlineDevID, State: "offline", Accelerator: "GPU"},
+	}})
+	app := mountApp(t, &fakeVisor{})
+	for _, path := range []string{"/v1/gpus", "/v1/gpus?idle=true", "/v1/gpus/" + multiGPUDevID, "/v1/compute/fleet"} {
+		code, body := do(t, app, http.MethodGet, path, "acme", nil)
+		var got struct {
+			Degraded []sourceFailure
+			GPUs     []GPU
+			Units    []fleetUnit
+			Status   string
+		}
+		if code != http.StatusOK || json.Unmarshal(body, &got) != nil || len(got.Degraded) != 1 ||
+			got.Degraded[0].Source != "queue" || got.Degraded[0].Reason == "" || strings.Contains(string(body), "private backend detail") {
+			t.Errorf("%s must show unavailable queue: %d %s", path, code, body)
+			continue
+		}
+		switch path {
+		case "/v1/gpus":
+			if len(got.GPUs) != 3 || got.GPUs[0].Status != "unknown" || got.GPUs[1].Status != "offline" || got.GPUs[2].Status != "busy" {
+				t.Errorf("lost inventory or reported false availability: %s", body)
+			}
+		case "/v1/gpus?idle=true":
+			if got.GPUs == nil || len(got.GPUs) != 0 {
+				t.Errorf("unknown GPU advertised as idle: %s", body)
+			}
+		case "/v1/compute/fleet":
+			if len(got.Units) != 1 || got.Units[0].Unit != "node" {
+				t.Errorf("lost fleet unit: %s", body)
+			}
+		default:
+			if got.Status != "unknown" {
+				t.Errorf("misleading GPU status: %s", body)
+			}
+		}
 	}
 }
 
@@ -534,8 +686,7 @@ func TestGPURunQueueCancelAndLegacyCompat(t *testing.T) {
 	// 7. Cross-org caller sees empty queue and cannot cancel acme's jobs (404).
 	code, body = doGPUAs(t, app, http.MethodGet, "/v1/gpus/queue", "other", "u-eve", nil)
 	var otherQ jobList
-	_ = json.Unmarshal(body, &otherQ)
-	if code != http.StatusOK || len(otherQ.Jobs) != 0 {
+	if code != http.StatusOK || json.Unmarshal(body, &otherQ) != nil || otherQ.Jobs == nil || len(otherQ.Jobs) != 0 {
 		t.Fatalf("cross-org queue want empty, got %d %+v", code, otherQ.Jobs)
 	}
 	if code, _ := doGPUAs(t, app, http.MethodDelete, "/v1/gpus/queue/run-research-bench", "other", "u-eve", nil); code != http.StatusNotFound {

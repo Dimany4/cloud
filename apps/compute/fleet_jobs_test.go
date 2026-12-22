@@ -3,7 +3,7 @@ package compute
 // fleet_jobs_test.go — the gpu-jobs queue view + manage surface. The load-bearing
 // logic is pure (taskQueue→gpu parse, status normalize, filter, per-node counts, the
 // worker-sample builder) and tested directly; the routes are tested for tenancy +
-// fail-soft against an unwired engine (gpuJobs → empty, cancel → 503).
+// unavailability when the engine is unwired.
 
 import (
 	"context"
@@ -133,7 +133,7 @@ func TestSampleIngestBuild(t *testing.T) {
 	}
 }
 
-// ---- route tenancy + fail-soft (no engine wired in unit tests) ----
+// ---- route tenancy + availability (no engine wired in unit tests) ----
 
 func TestFleetJobsRequiresTenant(t *testing.T) {
 	app := mountApp(t, &fakeVisor{})
@@ -154,23 +154,15 @@ func TestFleetJobsRequiresTenant(t *testing.T) {
 	}
 }
 
-// With a validated tenant but no tasks engine wired, the queue reads empty (never a
-// 500) and cancel reports the engine is not ready — the fail-soft contract.
-func TestFleetJobsFailSoftAndIngest(t *testing.T) {
+func TestFleetJobsUnavailableAndIngest(t *testing.T) {
+	workflowSocket(t)
 	app := mountApp(t, &fakeVisor{})
 
-	code, body := do(t, app, http.MethodGet, "/v1/compute/fleet/jobs", "acme", nil)
-	if code != http.StatusOK {
-		t.Fatalf("GET /v1/fleet/jobs want 200, got %d: %s", code, body)
-	}
-	var got struct {
-		Jobs []gpuJob `json:"jobs"`
-	}
-	if err := json.Unmarshal(body, &got); err != nil {
-		t.Fatalf("decode jobs: %v", err)
-	}
-	if len(got.Jobs) != 0 {
-		t.Fatalf("want empty jobs on an unwired engine, got %d", len(got.Jobs))
+	for _, path := range []string{"/v1/gpus/queue", "/v1/compute/fleet/jobs"} {
+		code, body := do(t, app, http.MethodGet, path, "acme", nil)
+		if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "queue unavailable") {
+			t.Errorf("%s with no workflow peer: %d %s", path, code, body)
+		}
 	}
 
 	// Sample ingest accepts a well-formed report (the warehouse write is detached).
@@ -182,11 +174,6 @@ func TestFleetJobsFailSoftAndIngest(t *testing.T) {
 		t.Fatalf("unit-less sample want 400, got %d", code)
 	}
 	// Cancel, Submit + Get with no workflow peer wired are clean 503s.
-	sockDir, _ := os.MkdirTemp("", "nowf")
-	defer os.RemoveAll(sockDir)
-	t.Setenv("ZIP_RUNTIME_DIR", sockDir)
-	plane.Unbind()
-	defer plane.Unbind()
 	if code, _ := do(t, app, http.MethodPost, "/v1/compute/fleet/jobs/j1/cancel", "acme", nil); code != http.StatusServiceUnavailable {
 		t.Fatalf("cancel with unwired engine want 503, got %d", code)
 	}
