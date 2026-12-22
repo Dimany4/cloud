@@ -79,6 +79,10 @@ type Sandboxes struct {
 	// request can show.
 	LeaseIns func(in client.LeaseIn)
 
+	// LeaseErr, when set, runs before allocating a pod and returns an error to
+	// simulate policy/billing refusals (e.g. 402 on persistent project leases).
+	LeaseErr func(in client.LeaseIn) error
+
 	// Other answers a line none of the shapes run interprets — a start script, say.
 	// Nil answers it empty with exit 0.
 	Other func(id string, argv []string) client.Ran
@@ -201,6 +205,11 @@ func (s *Sandboxes) lease(ctx context.Context, in *client.LeaseIn) (*client.Leas
 	}
 	if s.LeaseIns != nil {
 		s.LeaseIns(*in)
+	}
+	if s.LeaseErr != nil {
+		if err := s.LeaseErr(*in); err != nil {
+			return nil, err
+		}
 	}
 	id := strings.TrimSpace(in.ID)
 	if id != "" && s.parked[id] != nil {

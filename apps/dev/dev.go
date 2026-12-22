@@ -511,6 +511,19 @@ func readCellDevLog(cctx context.Context, cellID string) string {
 // Dev not starting is a 503, never a 502: Cloudflare replaces every origin 502 on
 // api.hanzo.ai with its own page, and the reason below is the one thing the caller
 // needs to read.
+// canFallbackToScratch reports whether a persistent-project lease refusal is an
+// ordinary wallet-balance 402 that may fall back to apps/sandbox's Free-plan
+// scratch allowance (no persistent project disk, capped at freeTTL and gated by
+// AllowanceSandbox). Enforced spend caps (`spend_cap_exceeded`) are NEVER
+// bypassed.
+func canFallbackToScratch(err error) bool {
+	var he *zip.HTTPError
+	if !errors.As(err, &he) || he.Status != http.StatusPaymentRequired {
+		return false
+	}
+	return he.Code != "spend_cap_exceeded" && !strings.Contains(he.Error(), "spend_cap_exceeded")
+}
+
 func takeCell(ctx context.Context, account, issuer, bearer, subject, thread string) (*client.Leased, error) {
 	proj := project(subject, thread)
 	org, _ := cloud.Tenant(ctx)
@@ -524,6 +537,9 @@ func takeCell(ctx context.Context, account, issuer, bearer, subject, thread stri
 		return nil, err
 	}
 	cell, err := sandboxpeer.SandboxLease(ctx, &client.LeaseIn{ID: held.ID, Class: class, Project: proj, Bearer: bearer})
+	if err != nil && held.ID == "" && canFallbackToScratch(err) {
+		cell, err = sandboxpeer.SandboxLease(ctx, &client.LeaseIn{Class: class, Bearer: bearer})
+	}
 	if err != nil {
 		return nil, err
 	}
