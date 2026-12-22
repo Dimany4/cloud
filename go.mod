@@ -104,7 +104,7 @@ require (
 	hanzo.ai/money v0.2.6
 	hanzo.ai/namespace v1.2.1
 	hanzo.ai/o11y v1.5.109
-	hanzo.ai/orm v0.6.52
+	hanzo.ai/orm v0.6.53
 	hanzo.ai/outbound v1.0.1
 	hanzo.ai/pubsub v1.5.7
 	hanzo.ai/reward v0.1.10
