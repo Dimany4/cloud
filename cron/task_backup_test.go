@@ -259,6 +259,10 @@ func TestGitStandbySyncGitBackupAndSyntheticQualify(t *testing.T) {
 	_, _ = store.Put(ctx, "git", "packages/img", strings.NewReader("oci-layer"), 9, object.Put{})
 
 	forgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/version" {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = w.Write([]byte(`{"version":"1.28.8"}`))
 	}))
 	defer forgeSrv.Close()

@@ -103,18 +103,14 @@ func isTaskActive(name string) bool {
 	return busy
 }
 
-// RunTaskActivity resolves the entry's current task.json, enforces leadership
-// and Forbid concurrency, heartbeats the durable engine while executing the
-// registered Go handler in-process, and records the outcome into telemetry and
-// cron-status.
+// RunTaskActivity resolves the entry's current task.json, enforces Forbid
+// concurrency, heartbeats the durable engine while executing the registered Go
+// handler in-process, and records the outcome into telemetry and cron-status.
+// Scheduled ticks are deduplicated cluster-wide by the durable tasks engine
+// (tick idempotency key in PostgreSQL), while manual admin triggers can arrive
+// on any replica, so RunTaskActivity executes directly on the owning replica.
 func RunTaskActivity(ctx context.Context, in EntryInput) (TaskResult, error) {
-	var (
-		out TaskResult
-		err error
-	)
-	if herr := held(ctx, func(ctx context.Context) { out, err = runTask(ctx, in) }); herr != nil {
-		err = fmt.Errorf("cron %q: %w; the process holding cron runs it", in.Name, herr)
-	}
+	out, err := runTask(ctx, in)
 	made := out.Summary
 	if made == "" {
 		made = out.Task

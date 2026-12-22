@@ -144,8 +144,8 @@ func buildBaseArchive(w io.Writer, stamp string, schemas []baseSchemaSummary, da
 				if serr != nil || !fi.Mode().IsRegular() {
 					return nil
 				}
-				// Skip oversized transient files (>64 MiB) so in-process archive stays bounded.
-				if fi.Size() > 64<<20 {
+				// Skip oversized transient files (>16 MiB) so in-process archive stays bounded.
+				if fi.Size() > 16<<20 {
 					return nil
 				}
 				rel, rerr := filepath.Rel(dataDir, path)
@@ -156,17 +156,21 @@ func buildBaseArchive(w io.Writer, stamp string, schemas []baseSchemaSummary, da
 				if oerr != nil {
 					return nil
 				}
-				defer f.Close()
+				data, rerr := io.ReadAll(io.LimitReader(f, (16<<20)+1))
+				_ = f.Close()
+				if rerr != nil || len(data) > 16<<20 {
+					return nil
+				}
 				hdr := &tar.Header{
 					Name:    "files/" + filepath.ToSlash(rel),
 					Mode:    0o644,
-					Size:    fi.Size(),
+					Size:    int64(len(data)),
 					ModTime: fi.ModTime().UTC(),
 				}
 				if err := tw.WriteHeader(hdr); err != nil {
 					return err
 				}
-				if _, err := io.CopyN(tw, f, fi.Size()); err != nil && err != io.EOF {
+				if _, err := tw.Write(data); err != nil {
 					return err
 				}
 				localFiles++
