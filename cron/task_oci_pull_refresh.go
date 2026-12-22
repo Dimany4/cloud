@@ -33,7 +33,9 @@ type ociPullRefreshParams struct {
 	Resource                string   `json:"resource,omitempty"`
 	Registry                string   `json:"registry,omitempty"`
 	Username                string   `json:"username,omitempty"`
-	Targets                 []string `json:"targets,omitempty"` // "namespace:secretName"
+	Targets                 []string `json:"targets,omitempty"`    // "namespace:secretName" (.dockerconfigjson)
+	GitScope                string   `json:"gitScope,omitempty"`   // OAuth scope for gitTargets (default "read:repository")
+	GitTargets              []string `json:"gitTargets,omitempty"` // "namespace:secretName" (patches data.password)
 }
 
 var defaultOCIPullTargets = []string{
@@ -79,6 +81,9 @@ func (p *ociPullRefreshParams) withDefaults() {
 	}
 	if len(p.Targets) == 0 {
 		p.Targets = append([]string(nil), defaultOCIPullTargets...)
+	}
+	if p.GitScope == "" {
+		p.GitScope = "read:repository"
 	}
 }
 
@@ -237,8 +242,65 @@ func runOCIPullRefresh(ctx context.Context, raw json.RawMessage) (string, error)
 		refreshed++
 	}
 
-	return fmt.Sprintf("refreshed %d secrets for %s (forge pre-flight 200, preserved ghcr.io on %d/%d)",
-		refreshed, cfg.Registry, preservedGHCR, refreshed), nil
+	gitRefreshed := 0
+	if len(cfg.GitTargets) > 0 {
+		gitForm := url.Values{
+			"grant_type": {"urn:ietf:params:oauth:grant-type:jwt-bearer"},
+			"assertion":  {saJWT},
+			"scope":      {cfg.GitScope},
+			"resource":   {cfg.Resource},
+		}
+		gitCtx, cancelGit := context.WithTimeout(ctx, 20*time.Second)
+		defer cancelGit()
+		gitReq, err := http.NewRequestWithContext(gitCtx, http.MethodPost, cfg.IAMURL, strings.NewReader(gitForm.Encode()))
+		if err != nil {
+			return "", fmt.Errorf("build git IAM request: %w", err)
+		}
+		gitReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		gitResp, err := httpDo(gitReq)
+		if err != nil {
+			return "", fmt.Errorf("git IAM token exchange: %w", err)
+		}
+		gitBody, _ := io.ReadAll(io.LimitReader(gitResp.Body, 1<<16))
+		_ = gitResp.Body.Close()
+		if gitResp.StatusCode < 200 || gitResp.StatusCode > 299 {
+			return "", fmt.Errorf("git IAM token exchange returned HTTP %d", gitResp.StatusCode)
+		}
+		var gitTokOut struct {
+			AccessToken string `json:"access_token"`
+		}
+		if err := json.Unmarshal(gitBody, &gitTokOut); err != nil {
+			return "", fmt.Errorf("decode git IAM token response: %w", err)
+		}
+		gitTok := strings.TrimSpace(gitTokOut.AccessToken)
+		if !looksLikeJWT(gitTok) {
+			return "", fmt.Errorf("IAM returned invalid git access_token")
+		}
+		gitPatch, err := json.Marshal(map[string]any{
+			"data": map[string]string{
+				"password": base64.StdEncoding.EncodeToString([]byte(gitTok)),
+			},
+		})
+		if err != nil {
+			return "", fmt.Errorf("marshal git secret patch: %w", err)
+		}
+		for _, target := range cfg.GitTargets {
+			ns, secName, ok := strings.Cut(strings.TrimSpace(target), ":")
+			if !ok || ns == "" || secName == "" {
+				return "", fmt.Errorf("invalid git target %q (want namespace:secret)", target)
+			}
+			if _, err := cs.CoreV1().Secrets(ns).Patch(
+				ctx, secName, types.StrategicMergePatchType, gitPatch,
+				metav1.PatchOptions{FieldManager: "cloud-cron"},
+			); err != nil {
+				return "", fmt.Errorf("patch git secret %s/%s: %w", ns, secName, err)
+			}
+			gitRefreshed++
+		}
+	}
+
+	return fmt.Sprintf("refreshed %d secrets for %s (forge pre-flight 200, preserved ghcr.io on %d/%d, gitTargets=%d)",
+		refreshed, cfg.Registry, preservedGHCR, refreshed, gitRefreshed), nil
 }
 
 func looksLikeJWT(s string) bool {
