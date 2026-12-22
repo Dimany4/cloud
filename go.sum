@@ -3009,6 +3009,8 @@ hanzo.ai/cek v0.2.13-0.20261220063739-d68ae1ff9ba9 h1:eogWYoLCYRh/Sfx9L/j+Q6/tuY
 hanzo.ai/cek v0.2.13-0.20261220063739-d68ae1ff9ba9/go.mod h1:yyEHz8nwRZHn+/kGXn9rXtg23SjovYBXODnJ3eJ3mhM=
 hanzo.ai/ci v1.0.134-0.20261114032131-e71377ee80a3 h1:JhK/JCA4wcSMJ5OlnvBY2I1o93lpPa+4T0pyliz9ytQ=
 hanzo.ai/ci v1.0.134-0.20261114032131-e71377ee80a3/go.mod h1:5dmBmdf8BKH5x0zHInQpp1X6s5RyS4e3pOTEHT89uOA=
+hanzo.ai/ci v1.0.134 h1:/XyfP23tCettJaW3AmjVp9Q/uSp+qIIKBy4ZIRYdPAw=
+hanzo.ai/ci v1.0.134/go.mod h1:5dmBmdf8BKH5x0zHInQpp1X6s5RyS4e3pOTEHT89uOA=
 hanzo.ai/commerce v1.50.299 h1:PtQkBpSqGAl3Dwe4KgvDYsJkMa+MWZkfPN5+3MVfvxE=
 hanzo.ai/commerce v1.50.299/go.mod h1:OItR9fLsA698OBBArX9/DSWtIgUubCw2mCgJeyq4cXo=
 hanzo.ai/csqlite v0.1.4 h1:ER196WW41jGKnvZHQa70B5dZnIknPGbThzuHHCVjpFA=
