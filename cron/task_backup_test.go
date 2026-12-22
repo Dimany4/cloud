@@ -126,6 +126,15 @@ func TestKVBackupInProcess(t *testing.T) {
 	if st == nil || st.SHA256 == "" || st.Bytes <= 0 {
 		t.Fatalf("stored status = %+v", st)
 	}
+	for _, raw := range []string{"kv://user:pass@kv-ha:6381/0", "redis://user:pass@kv-ha:6381/0"} {
+		opt, err := parseBackupKVURL(raw)
+		if err != nil {
+			t.Fatalf("parseBackupKVURL(%q): %v", raw, err)
+		}
+		if opt.Addr != "kv-ha:6381" {
+			t.Fatalf("parseBackupKVURL(%q) Addr = %q, want kv-ha:6381", raw, opt.Addr)
+		}
+	}
 }
 
 func TestDatastoreBackupVerifyAndFreshFull(t *testing.T) {

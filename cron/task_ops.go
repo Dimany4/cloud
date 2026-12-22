@@ -247,11 +247,11 @@ type qualifyParams struct {
 }
 
 var defaultQualifyTargets = []qualifyTarget{
-	{Name: "hanzo_web", URL: "https://hanzo.ai"},
+	{Name: "hanzo_iam", URL: "https://hanzo.ai/.well-known/openid-configuration"},
 	{Name: "api_health", URL: "https://api.hanzo.ai/v1/health", ExpectJSONStatus: "ok"},
 	{Name: "git_forge", URL: "https://git.hanzo.ai"},
 	{Name: "platform_ai", URL: "https://platform.hanzo.ai"},
-	{Name: "hanzo_login", URL: "https://hanzo.ai/login"},
+	{Name: "console_ai", URL: "https://console.hanzo.ai"},
 }
 
 type qualifyCheckResult struct {
