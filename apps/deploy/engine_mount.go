@@ -814,12 +814,29 @@ type appliedResource struct {
 	Status string `json:"status"`
 }
 
-// engineRestConfig builds a rest.Config from the in-cluster service account,
-// falling back to KUBECONFIG for local/dev — the SAME construction as
-// newClients() (deploy.go), so the engine talks to the same cluster.
+// engineAccount is the Kubernetes account every engine read and write is made as. The
+// rights to deploy belong to it (universe: infra/k8s/rbac/cd-application-controller.yaml,
+// with the admission policy that admits only declared workloads), never to the account
+// this internet-facing process runs under. That one holds a single right here: to
+// impersonate this account.
+const engineAccount = "system:serviceaccount:hanzo-cd:hanzocd-application-controller"
+
+// asEngineAccount returns cfg acting as engineAccount. A cluster that does not grant the
+// impersonation refuses every call, so nothing falls back to this process's own rights.
+func asEngineAccount(cfg *rest.Config) *rest.Config {
+	out := rest.CopyConfig(cfg)
+	out.Impersonate = rest.ImpersonationConfig{UserName: engineAccount}
+	return out
+}
+
+// engineRestConfig builds a rest.Config from the in-cluster service account, acting as
+// engineAccount, and falls back to KUBECONFIG as itself for local/dev — the same cluster
+// newClients() (deploy.go) talks to.
 func engineRestConfig() (*rest.Config, error) {
 	cfg, err := rest.InClusterConfig()
-	if err != nil {
+	if err == nil {
+		cfg = asEngineAccount(cfg)
+	} else {
 		cc := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
 			clientcmd.NewDefaultClientConfigLoadingRules(), &clientcmd.ConfigOverrides{})
 		cfg, err = cc.ClientConfig()
