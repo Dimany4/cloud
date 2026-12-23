@@ -51,6 +51,10 @@ func open() warehouseClient {
 			conn = openZAPWarehouse(cfg)
 			return
 		}
+		if dsdriver.NeedsTLS(cfg.Addr, dsdriver.TLSOptions{Role: "cloud"}) {
+			conn = openMTLSWarehouse(cfg)
+			return
+		}
 		conn = ormds.Open(cfg)
 	})
 	return conn
