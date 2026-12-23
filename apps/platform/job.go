@@ -92,6 +92,40 @@ var safeLabel = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 // name that climbs out of its segment is refused where it is read.
 func safeSegment(s string) bool { return safeLabel.MatchString(s) && s != "." && s != ".." }
 
+// forgeRunnerLabels maps the labels a Factory workflow job requested to the
+// `<label>:host` entries the ephemeral Kata runner advertises. Standard Ubuntu
+// 24.04 / Linux amd64 jobs (`linux-amd64`, `ubuntu-24.04`, `ubuntu-latest`)
+// advertise all three standard Ubuntu 24.04 labels out of the box so workflows
+// targeting `runs-on: ubuntu-24.04` or `ubuntu-latest` match ephemeral Kata
+// runners cleanly without retired static runners or env-var configuration.
+// Specialized labels (build, deploy, arm64, gpu) stay scoped to what was asked.
+func forgeRunnerLabels(requested []string) []string {
+	var out []string
+	seen := make(map[string]bool, len(requested)+3)
+	add := func(label string) {
+		entry := label + ":host"
+		key := strings.ToLower(entry)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, entry)
+		}
+	}
+	standardUbuntu := false
+	for _, l := range requested {
+		add(l)
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "linux-amd64", "ubuntu-24.04", "ubuntu-latest":
+			standardUbuntu = true
+		}
+	}
+	if standardUbuntu {
+		add("linux-amd64")
+		add("ubuntu-24.04")
+		add("ubuntu-latest")
+	}
+	return out
+}
+
 // runnerNode is the architecture a job's labels name, linux-amd64 or
 // linux-arm64. A job that names none runs on either node. macOS and Windows
 // have no node here and are refused ([cloud.Podless]). Labels are read in any
@@ -317,11 +351,8 @@ func launch(s *cloud.Service[state], ctx context.Context, ev cloud.JobEvent) (st
 		if registered, err = runnerName(name); err != nil {
 			return "", err
 		}
-		labels := make([]string, len(ev.Labels))
-		for i, l := range ev.Labels {
-			labels[i] = l + ":host"
-		}
-		// The names are the ones the runner image's scripts/run.sh reads (git-runner), and the
+		labels := forgeRunnerLabels(ev.Labels)
+		// The names are the ones the runner image's entrypoint reads (git-runner), and the
 		// Factory organization the runner is registered for is the owner of the repository.
 		env = []any{
 			map[string]any{"name": "GIT_INSTANCE_URL", "value": ev.URL},

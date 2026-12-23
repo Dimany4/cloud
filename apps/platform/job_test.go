@@ -324,8 +324,8 @@ func TestLaunchRendersAForgeRunner(t *testing.T) {
 		t.Fatalf("runtimeClassName %v", spec["runtimeClassName"])
 	}
 	c := spec["containers"].([]any)[0].(map[string]any)
-	if c["image"] != "oci.hanzo.ai/hanzoai/git-runner:4" {
-		t.Fatalf("image %v", c["image"])
+	if c["image"] != defaultRunnerImage {
+		t.Fatalf("image %v, want %v", c["image"], defaultRunnerImage)
 	}
 	env := map[string]string{}
 	for _, e := range c["env"].([]any) {
@@ -1804,5 +1804,52 @@ func TestARunnerStartsOnlyForAPairTheForgeHolds(t *testing.T) {
 	// the reason is logged once for a pair, and the plane answers it 422 so a receiver can tell it from a full cluster
 	if !firstRefusal("lux", "luxfi-once") || firstRefusal("lux", "luxfi-once") {
 		t.Fatal("a refusal is logged once for a pair")
+	}
+}
+
+func TestForgeRunnerLabels(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{
+			name: "linux-amd64 advertises ubuntu-24.04 and ubuntu-latest",
+			in:   []string{"linux-amd64"},
+			want: []string{"linux-amd64:host", "ubuntu-24.04:host", "ubuntu-latest:host"},
+		},
+		{
+			name: "ubuntu-24.04 advertises linux-amd64 and ubuntu-latest",
+			in:   []string{"ubuntu-24.04"},
+			want: []string{"ubuntu-24.04:host", "linux-amd64:host", "ubuntu-latest:host"},
+		},
+		{
+			name: "ubuntu-latest advertises linux-amd64 and ubuntu-24.04",
+			in:   []string{"ubuntu-latest"},
+			want: []string{"ubuntu-latest:host", "linux-amd64:host", "ubuntu-24.04:host"},
+		},
+		{
+			name: "specialized build label stays scoped",
+			in:   []string{"hanzo-build-linux-amd64"},
+			want: []string{"hanzo-build-linux-amd64:host"},
+		},
+		{
+			name: "arm64 label stays scoped",
+			in:   []string{"linux-arm64"},
+			want: []string{"linux-arm64:host"},
+		},
+		{
+			name: "deploy label stays scoped",
+			in:   []string{"deploy-linux-amd64"},
+			want: []string{"deploy-linux-amd64:host"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := forgeRunnerLabels(tc.in)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("forgeRunnerLabels(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
