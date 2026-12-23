@@ -213,11 +213,12 @@ func dumpKVToFile(ctx context.Context, cfg kvBackupParams, stamp, dstPath string
 
 func parseBackupKVURL(raw string) (*kvc.Options, error) {
 	norm := strings.TrimSpace(raw)
+	// github.com/hanzokv/go/v9 expects kv:// or kvs:// schemes.
 	switch {
-	case strings.HasPrefix(norm, "kv://"):
-		norm = "redis://" + strings.TrimPrefix(norm, "kv://")
-	case strings.HasPrefix(norm, "kvs://"):
-		norm = "rediss://" + strings.TrimPrefix(norm, "kvs://")
+	case strings.HasPrefix(norm, "redis://"):
+		norm = "kv://" + strings.TrimPrefix(norm, "redis://")
+	case strings.HasPrefix(norm, "rediss://"):
+		norm = "kvs://" + strings.TrimPrefix(norm, "rediss://")
 	}
 	opt, err := kvc.ParseURL(norm)
 	if err != nil {

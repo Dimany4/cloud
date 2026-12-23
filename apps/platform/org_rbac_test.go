@@ -14,7 +14,10 @@ import (
 	"hanzo.ai/cloud/internal/sqltest"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	clienttesting "k8s.io/client-go/testing"
 )
 
 // fastRBAC shrinks the readiness-wait timings so the race-window tests run in
@@ -195,4 +198,77 @@ func TestFreshOrgDeployFailsClosedOn503NotCreate502(t *testing.T) {
 			t.Fatalf("fresh-org 503 must record one honest 'error' deployment, got code=%d deps=%+v", code, deps)
 		}
 	})
+}
+
+// TestTenantRBACProbeRequiresCreateNotClusterRead guards against hanzo-inc/cloud#1491:
+// ClusterRole/cloud grants cluster-wide read-only get/list/watch on resourcequotas
+// for capacity placement. Probing "get" therefore falsely returns allowed=true
+// before the operator's per-tenant write RoleBinding lands (causing ensureBoundObject
+// to fail with 403 Forbidden / 502). The readiness gate MUST probe "create".
+func TestTenantRBACProbeRequiresCreateNotClusterRead(t *testing.T) {
+	k := fakeK8s()
+	k.rbacReadyTimeout = 30 * time.Millisecond
+	k.rbacPollInitial = 5 * time.Millisecond
+	fake := k.dyn.(*dynamicfake.FakeDynamicClient)
+
+	var allowCreate atomic.Bool
+	var seenVerbs []string
+	fake.PrependReactor("create", "selfsubjectaccessreviews", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		obj := a.(clienttesting.CreateAction).GetObject().(*unstructured.Unstructured).DeepCopy()
+		verb, _, _ := unstructured.NestedString(obj.Object, "spec", "resourceAttributes", "verb")
+		seenVerbs = append(seenVerbs, verb)
+		// Simulate ClusterRole/cloud: read-only "get" is always allowed cluster-wide,
+		// while "create" is only allowed once the per-tenant RoleBinding lands.
+		allowed := verb == "get" || (verb == "create" && allowCreate.Load())
+		_ = unstructured.SetNestedField(obj.Object, allowed, "status", "allowed")
+		return true, obj, nil
+	})
+
+	ns := tenantNamespace("brucegr33n33")
+
+	// Before the per-tenant RoleBinding lands: read-only cluster access must NOT
+	// satisfy ensureTenantReady or waitForTenantRBAC.
+	ready, err := k.ensureTenantReady(context.Background(), ns, "brucegr33n33")
+	if err != nil {
+		t.Fatalf("ensureTenantReady returned unexpected error: %v", err)
+	}
+	if ready {
+		t.Fatal("ensureTenantReady must return false when only cluster-wide 'get' (not 'create') is allowed")
+	}
+	if err := k.waitForTenantRBAC(context.Background(), ns); !errors.Is(err, errTenantProvisioning) {
+		t.Fatalf("waitForTenantRBAC must return errTenantProvisioning when 'create' is denied, got: %v", err)
+	}
+	if len(seenVerbs) == 0 {
+		t.Fatal("expected at least one SSAR probe")
+	}
+	for _, v := range seenVerbs {
+		if v != "create" {
+			t.Fatalf("tenant RBAC probe must check verb \"create\", got %q", v)
+		}
+	}
+
+	// Once the per-tenant RoleBinding grants 'create', readiness resolves immediately.
+	allowCreate.Store(true)
+	ready, err = k.ensureTenantReady(context.Background(), ns, "brucegr33n33")
+	if err != nil || !ready {
+		t.Fatalf("ensureTenantReady must return true once 'create' is allowed: ready=%v err=%v", ready, err)
+	}
+	if err := k.waitForTenantRBAC(context.Background(), ns); err != nil {
+		t.Fatalf("waitForTenantRBAC must succeed once 'create' is allowed: %v", err)
+	}
+}
+
+// TestDeployErrStatusBuildHoldIs503 guards against hanzo-inc/cloud#1494:
+// ValidatingAdmissionPolicy 'tenant-build-hold' is an intentional cluster-side
+// hold on customer builds (not a broken upstream gateway) and must map to 503
+// Service Unavailable, while other admission/RBAC failures remain 502.
+func TestDeployErrStatusBuildHoldIs503(t *testing.T) {
+	holdErr := errors.New(`jobs.batch "pf-runner-iqncfxalinq8" is forbidden: ValidatingAdmissionPolicy 'tenant-build-hold' with binding 'tenant-build-hold' denied request: customer builds are on hold until they run in visor; estate builds are unaffected`)
+	if got := deployErrStatus(holdErr); got != http.StatusServiceUnavailable {
+		t.Fatalf("deployErrStatus(tenant-build-hold) = %d, want 503", got)
+	}
+	otherAdmissionErr := errors.New(`jobs.batch "pf-runner-1" is forbidden: ValidatingAdmissionPolicy 'hanzo-build-pod-guardrails' denied request`)
+	if got := deployErrStatus(otherAdmissionErr); got != http.StatusBadGateway {
+		t.Fatalf("deployErrStatus(other ValidatingAdmissionPolicy) = %d, want 502", got)
+	}
 }

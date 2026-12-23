@@ -622,3 +622,49 @@ func TestPoolWritesReachTheNounAddresses(t *testing.T) {
 		}
 	}
 }
+
+// TestVisorErrorEnvelopeNotFoundMapsTo404 guards against hanzo-inc/cloud#1443:
+// Visor reports missing machines inside an HTTP 200 error envelope
+// ({"status":"error","msg":"no machine evo in hanzo"}). GET /v1/compute/machines/:id
+// must surface 404 not_found JSON rather than 502 bad_gateway, while real upstream
+// errors still map to 502.
+func TestVisorErrorEnvelopeNotFoundMapsTo404(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/machines/{owner}/{name}", func(w http.ResponseWriter, r *http.Request) {
+		owner, name := r.PathValue("owner"), r.PathValue("name")
+		w.Header().Set("Content-Type", "application/json")
+		switch name {
+		case "evo", "evo.local":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "error",
+				"msg":    "no machine " + name + " in " + owner,
+			})
+		case "missing":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "error",
+				"msg":    "machine not found",
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "error",
+				"msg":    "upstream database timeout",
+			})
+		}
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	app := mountAt(t, srv.URL)
+
+	for _, id := range []string{"evo", "evo.local", "missing"} {
+		code, body := do(t, app, http.MethodGet, "/v1/compute/machines/"+id, "hanzo", nil)
+		if code != http.StatusNotFound {
+			t.Errorf("GET /v1/compute/machines/%s = %d (%s), want 404", id, code, body)
+		}
+	}
+
+	code, body := do(t, app, http.MethodGet, "/v1/compute/machines/broken", "hanzo", nil)
+	if code != http.StatusBadGateway {
+		t.Errorf("GET /v1/compute/machines/broken = %d (%s), want 502", code, body)
+	}
+}

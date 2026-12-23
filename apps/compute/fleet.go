@@ -452,16 +452,11 @@ type jobList struct {
 // and the node claiming it, optionally narrowed to one GPU's queue and/or one status.
 //
 // A job whose worker died — STARTED with an elapsed lease and not yet reclaimed —
-// reads "stalled", not "running". Fail-soft: an unavailable tasks engine yields an
-// empty queue rather than an error.
+// reads "stalled". An incomplete queue read returns 503.
 //
 // Response: {"jobs":[{"id":"job-1","runId":"job-1","type":"studio.render","status":"running","gpu":"spark","worker":"spark","label":"hero","attempt":1}]}
 func (o ops) listFleetJobs(ctx context.Context, in *jobFilter) (*jobList, error) {
-	_, org, err := scope(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &jobList{Jobs: filterGPUJobs(gpuJobs(ctx, org), in.GPU, in.Status)}, nil
+	return o.listGPUQueue(ctx, &gpuQueueFilter{GPU: in.GPU, Status: in.Status})
 }
 
 // jobSubmit enqueues one job onto the caller org's canonical "gpu" fleet queue.

@@ -98,7 +98,8 @@ type GPU struct {
 	// UtilizationPct is the latest observed GPU utilization percentage (0..100).
 	// Omitted when no live telemetry has been reported, never fabricated as 0.
 	UtilizationPct *float64 `json:"utilization_pct,omitempty"`
-	// Status is the accelerator's operational state: "idle", "busy", or "offline".
+	// Status is the accelerator's operational state: "idle", "busy", "offline", or
+	// "unknown" when a queue outage prevents confirming idleness.
 	Status string `json:"status"`
 	// ActiveJobID is the id of the GPU queue job currently running on this GPU or device.
 	ActiveJobID string `json:"active_job_id,omitempty"`
@@ -141,7 +142,8 @@ type gpuDetail struct {
 	MemoryGB int `json:"memory_gb,omitempty"`
 	// UtilizationPct is the latest observed GPU utilization percentage (0..100).
 	UtilizationPct *float64 `json:"utilization_pct,omitempty"`
-	// Status is the accelerator's operational state: "idle", "busy", or "offline".
+	// Status is the accelerator's operational state: "idle", "busy", "offline", or
+	// "unknown" when a queue outage prevents confirming idleness.
 	Status string `json:"status"`
 	// ActiveJobID is the id of the GPU queue job currently running on this GPU or device.
 	ActiveJobID string `json:"active_job_id,omitempty"`
@@ -159,6 +161,9 @@ type gpuDetail struct {
 	ActiveReservation *FleetReservation `json:"active_reservation,omitempty"`
 	// QueueDepth is the number of queued jobs targeting this GPU or its host device.
 	QueueDepth int `json:"queue_depth"`
+	// Degraded identifies unavailable sources. Queue depth and active job
+	// are unknown when the queue is listed here.
+	Degraded []sourceFailure `json:"degraded,omitempty"`
 }
 
 // gpuQuery filters GET /v1/gpus within the caller's validated tenant org.
@@ -178,6 +183,9 @@ type orgGPUList struct {
 	// GPUs is the caller org's physical accelerators matching the query filters,
 	// one entry per physical card across linked devices, BYO workers, and cloud GPU machines.
 	GPUs []GPU `json:"gpus"`
+	// Degraded identifies unavailable sources. Queue counts and active jobs
+	// are unknown when the queue is listed here.
+	Degraded []sourceFailure `json:"degraded,omitempty"`
 }
 
 // gpuRef addresses one physical GPU by path :id.
@@ -232,8 +240,8 @@ func (o ops) listOrgGPUs(ctx context.Context, in *gpuQuery) (*orgGPUList, error)
 	if in != nil && in.MinMemoryGB < 0 {
 		return nil, zip.ErrBadRequest("min_memory_gb must be non-negative")
 	}
-	gpus, _ := o.composeOrgGPUs(ctx, c, org)
-	return &orgGPUList{GPUs: filterOrgGPUs(gpus, in)}, nil
+	gpus, meta := o.composeOrgGPUs(ctx, c, org)
+	return &orgGPUList{GPUs: filterOrgGPUs(gpus, in), Degraded: meta.degraded}, nil
 }
 
 // getOrgGPU returns detailed status for one physical GPU in the caller's org,
@@ -270,6 +278,7 @@ func (o ops) getOrgGPU(ctx context.Context, in *gpuRef) (*gpuDetail, error) {
 		Source:         match.Source,
 		Hostname:       match.Hostname,
 		QueueDepth:     match.Queued,
+		Degraded:       meta.degraded,
 	}
 	if d, ok := meta.devices[match.DeviceID]; ok {
 		detail.Device = &gpuDeviceLink{
@@ -300,6 +309,7 @@ func (o ops) getOrgGPU(ctx context.Context, in *gpuRef) (*gpuDetail, error) {
 type gpuComposeMeta struct {
 	devices  map[string]client.HostDevice
 	jobsByID map[string]gpuJob
+	degraded []sourceFailure
 }
 
 func (o ops) composeOrgGPUs(ctx context.Context, c *zip.Ctx, org string) ([]GPU, gpuComposeMeta) {
@@ -388,11 +398,20 @@ func (o ops) composeOrgGPUs(ctx context.Context, c *zip.Ctx, org string) ([]GPU,
 	}
 
 	// Overlay live GPU queue jobs (canonical "gpu" + legacy "gpu-jobs").
-	jobs := gpuJobs(ctx, org)
-	for _, j := range jobs {
-		meta.jobsByID[j.ID] = j
+	jobs, err := o.gpuJobs(ctx, org)
+	if err != nil {
+		meta.degraded = queueDown()
+		for i := range out {
+			if out[i].Status == "idle" {
+				out[i].Status = "unknown"
+			}
+		}
+	} else {
+		for _, j := range jobs {
+			meta.jobsByID[j.ID] = j
+		}
+		overlayQueueOnGPUs(out, jobs)
 	}
-	overlayQueueOnGPUs(out, jobs)
 
 	// Overlay latest utilization samples for GPUs without heartbeat telemetry.
 	if c != nil {

@@ -5,6 +5,20 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	// migrateMu serializes schema migrations in-process so concurrent callers
+	// never race replicated ALTER TABLEs on the same replica (ClickHouse code 517).
+	migrateMu sync.Mutex
+
+	// Overridable hooks for unit tests.
+	migrateQuery    = Query
+	migrateExec     = Exec
+	migrateAttempts = 5
+	migrateBaseWait = 200 * time.Millisecond
 )
 
 // Migrate runs one schema statement so that repeating it costs nothing.
@@ -19,20 +33,61 @@ import (
 // Migrate reads the table's columns first and sends only the clauses whose column
 // is absent — one ALTER for all of them — and nothing when none is. A statement of
 // any other shape is executed as written.
+//
+// When a replicated table answers ClickHouse code 517 (replica metadata behind
+// Keeper), Migrate backs off and re-reads system.columns so columns applied by
+// another replica converge cleanly without erroring the caller.
 func Migrate(ctx context.Context, stmt string) error {
-	table, cols, ok := additive(stmt)
-	if !ok {
-		return Exec(ctx, stmt)
+	migrateMu.Lock()
+	defer migrateMu.Unlock()
+
+	table, cols, isAdditive := additive(stmt)
+	attempts := max(migrateAttempts, 1)
+	wait := migrateBaseWait
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		toRun := stmt
+		if isAdditive {
+			have, err := columnsOf(ctx, table)
+			if err != nil {
+				return fmt.Errorf("read columns of %s: %w", table, err)
+			}
+			toRun = missing(table, cols, have)
+			if toRun == "" {
+				return nil
+			}
+		}
+		err := migrateExec(ctx, toRun)
+		if err == nil {
+			return nil
+		}
+		if !isReplicaMetadataLag(err) || attempt == attempts-1 {
+			return err
+		}
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			wait *= 2
+		}
 	}
-	have, err := columnsOf(ctx, table)
-	if err != nil {
-		return fmt.Errorf("read columns of %s: %w", table, err)
+	return nil
+}
+
+// isReplicaMetadataLag reports ClickHouse code 517 ("Metadata on replica is not
+// up to date with common metadata in Zookeeper"), a transient condition while a
+// replica applies a concurrent or recent ALTER from Keeper.
+func isReplicaMetadataLag(err error) bool {
+	if err == nil {
+		return false
 	}
-	alter := missing(table, cols, have)
-	if alter == "" {
-		return nil
-	}
-	return Exec(ctx, alter)
+	msg := err.Error()
+	return strings.Contains(msg, "code: 517") ||
+		strings.Contains(msg, "Metadata on replica is not up to date")
 }
 
 // column is one ADD COLUMN IF NOT EXISTS clause: the column's name and its whole
@@ -100,7 +155,7 @@ func columnsOf(ctx context.Context, table string) (map[string]bool, error) {
 	if db, name, qualified := strings.Cut(table, "."); qualified {
 		query, args = "SELECT name FROM system.columns WHERE database = ? AND table = ?", []any{unquote(db), unquote(name)}
 	}
-	rows, err := Query(ctx, query, args...)
+	rows, err := migrateQuery(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -2,9 +2,16 @@ package books
 
 import (
 	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"hanzo.ai/cloud/internal/sqltest"
+	"hanzo.ai/cloud/sdk"
+	luxlog "lux.network/log"
+	"zap-proto.io/zip"
 )
 
 // ofxSGML is a synthetic OFX 1.x (SGML) statement: header block, uppercase leaf tags with NO
@@ -234,4 +241,35 @@ func TestImportIdempotentPost(t *testing.T) {
 				tb2.TotalDebit, tb2.TotalCredit, tb1.TotalDebit, tb1.TotalCredit)
 		}
 	})
+}
+
+// TestBankImportSurfacesCauseOnError guards against hanzo-inc/cloud#1419:
+// when mapBank fails, POST /v1/finance/bank/import must surface the underlying
+// cause in the error message rather than a bare "bank import failed".
+func TestBankImportSurfacesCauseOnError(t *testing.T) {
+	// Point CLOUD_DATA_DIR at a regular file so opening the org's ledger inside
+	// mapBank fails with a concrete OS/storage error.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	app := zip.New(zip.Config{Logger: luxlog.New("test")})
+	compose(app)
+	t.Setenv("CLOUD_DATA_DIR", blocker)
+	if err := Use(app, cloud.Deps{MasterKey: testMaster}); err != nil {
+		t.Fatalf("mount: %v", err)
+	}
+	t.Cleanup(func() { _ = Shutdown() })
+
+	code, _, body := hit(t, app, http.MethodPost, "/v1/finance/bank/import", "acme", []byte(ofxSGML))
+	if code != http.StatusBadGateway {
+		t.Fatalf("POST /v1/finance/bank/import on unwritable data dir = %d (%s), want 502", code, body)
+	}
+	msg := string(body)
+	if !strings.Contains(msg, "bank import failed:") {
+		t.Fatalf("expected underlying cause after 'bank import failed:', got: %s", msg)
+	}
+	if strings.Contains(msg, `"bank import failed"`) {
+		t.Fatalf("error body hides underlying cause: %s", msg)
+	}
 }

@@ -117,26 +117,26 @@ func TestAClientsOwnBooleansAreNeverStored(t *testing.T) {
 // holdout_blind is true only when a hypothesis the server registered fixes the
 // run's gate and dataset and precedes it, by the server's clock and sequence.
 func TestHoldoutBlindIsDerivedFromTheRegistration(t *testing.T) {
-	sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
-		quietDelivery(t)
-		for _, tc := range []struct {
-			name, why string
-			change    func(t *testing.T, app *zip.App, r *Run)
-		}{
-			{"names no hypothesis", "names no pre-registered hypothesis", func(_ *testing.T, _ *zip.App, r *Run) { r.Hypothesis = "" }},
-			{"another gate", "fixes gate", func(t *testing.T, app *zip.App, r *Run) {
-				registerFixture(t, app, "other-gate@1", fixtureDataset)
-				r.Hypothesis = fixtureHypothesisID("other-gate@1", fixtureDataset)
-			}},
-			{"another dataset", "not among the hypothesis' dataset_refs", func(t *testing.T, app *zip.App, r *Run) {
-				registerFixture(t, app, fixtureGate, "other-data")
-				r.Hypothesis = fixtureHypothesisID(fixtureGate, "other-data")
-			}},
-			{"no dataset digest", "no dataset digest", func(_ *testing.T, _ *zip.App, r *Run) { r.DatasetDigest = "" }},
-			{"started before registering", "not before the run's reported start", func(_ *testing.T, _ *zip.App, r *Run) { r.When = "2000-01-01T00:00:00Z" }},
-			{"confesses a leak", "holdout items influenced selection", func(_ *testing.T, _ *zip.App, r *Run) { r.HoldoutInfluencedSelection = true }},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, why string
+		change    func(t *testing.T, app *zip.App, r *Run)
+	}{
+		{"names no hypothesis", "names no pre-registered hypothesis", func(_ *testing.T, _ *zip.App, r *Run) { r.Hypothesis = "" }},
+		{"another gate", "fixes gate", func(t *testing.T, app *zip.App, r *Run) {
+			registerFixture(t, app, "other-gate@1", fixtureDataset)
+			r.Hypothesis = fixtureHypothesisID("other-gate@1", fixtureDataset)
+		}},
+		{"another dataset", "not among the hypothesis' dataset_refs", func(t *testing.T, app *zip.App, r *Run) {
+			registerFixture(t, app, fixtureGate, "other-data")
+			r.Hypothesis = fixtureHypothesisID(fixtureGate, "other-data")
+		}},
+		{"no dataset digest", "no dataset digest", func(_ *testing.T, _ *zip.App, r *Run) { r.DatasetDigest = "" }},
+		{"started before registering", "not before the run's reported start", func(_ *testing.T, _ *zip.App, r *Run) { r.When = "2000-01-01T00:00:00Z" }},
+		{"confesses a leak", "holdout items influenced selection", func(_ *testing.T, _ *zip.App, r *Run) { r.HoldoutInfluencedSelection = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
+				quietDelivery(t)
 				app := mountThread(t)
 				studyAndRuns(t, app)
 				r := runOf("subject", "art-subject", 78, 92)
@@ -144,9 +144,12 @@ func TestHoldoutBlindIsDerivedFromTheRegistration(t *testing.T) {
 				fileRuns(t, app, r)
 				derivedFalse(t, runRow(t, app, "subject"), "holdout_blind", tc.why)
 			})
-		}
+		})
+	}
 
-		t.Run("registered after the run was filed", func(t *testing.T) {
+	t.Run("registered after the run was filed", func(t *testing.T) {
+		sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
+			quietDelivery(t)
 			app := mountThread(t)
 			s, base, _ := improvementFixture()
 			if code, out := asWith(t, app, "harness", "POST", "/v1/research/studies", studyBatch{Studies: []Study{s}}, inProject); code != http.StatusOK {
@@ -301,27 +304,27 @@ func TestAHypothesisIsProposedByTheCaller(t *testing.T) {
 // design the scores: a run filed afterwards under another id, in another project, a
 // retracted one or one that recorded no digest cannot make the registration earlier.
 func TestAnEarlierLookDefeatsHoldoutBlind(t *testing.T) {
-	sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
-		quietDelivery(t)
-		elsewhere := func(r *http.Request) { r.Header.Set("X-Project-Id", "elsewhere") }
-		for _, tc := range []struct {
-			name  string
-			look  func(r *Run)
-			where func(r *http.Request)
-			after func(t *testing.T, app *zip.App, r Run)
-			blind bool
-		}{
-			{"a run of another id", func(r *Run) {}, inProject, nil, false},
-			{"a run of another project", func(r *Run) {}, elsewhere, nil, false},
-			{"a run retracted since", func(r *Run) {}, inProject, func(t *testing.T, app *zip.App, r Run) {
-				r.Revision = "retracted"
-				fileRuns(t, app, r)
-			}, false},
-			{"a run that recorded no digest of that benchmark", func(r *Run) { r.DatasetDigest = "" }, inProject, nil, false},
-			{"the same digest under another benchmark", func(r *Run) { r.Benchmark = "relabelled" }, inProject, nil, false},
-			{"a run of another dataset", func(r *Run) { r.DatasetDigest = "other-data" }, inProject, nil, true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+	elsewhere := func(r *http.Request) { r.Header.Set("X-Project-Id", "elsewhere") }
+	for _, tc := range []struct {
+		name  string
+		look  func(r *Run)
+		where func(r *http.Request)
+		after func(t *testing.T, app *zip.App, r Run)
+		blind bool
+	}{
+		{"a run of another id", func(r *Run) {}, inProject, nil, false},
+		{"a run of another project", func(r *Run) {}, elsewhere, nil, false},
+		{"a run retracted since", func(r *Run) {}, inProject, func(t *testing.T, app *zip.App, r Run) {
+			r.Revision = "retracted"
+			fileRuns(t, app, r)
+		}, false},
+		{"a run that recorded no digest of that benchmark", func(r *Run) { r.DatasetDigest = "" }, inProject, nil, false},
+		{"the same digest under another benchmark", func(r *Run) { r.Benchmark = "relabelled" }, inProject, nil, false},
+		{"a run of another dataset", func(r *Run) { r.DatasetDigest = "other-data" }, inProject, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
+				quietDelivery(t)
 				app := mountThread(t)
 				s, base, _ := improvementFixture()
 				if code, out := asWith(t, app, "harness", "POST", "/v1/research/studies", studyBatch{Studies: []Study{s}}, inProject); code != http.StatusOK {
@@ -349,8 +352,8 @@ func TestAnEarlierLookDefeatsHoldoutBlind(t *testing.T) {
 				}
 				derivedFalse(t, row, "holdout_blind", "before the hypothesis was registered")
 			})
-		}
-	})
+		})
+	}
 }
 
 // provenance_clean needs a decontamination record that names the training data the
@@ -489,21 +492,21 @@ func TestAnArtifactWithNoFilerOrInAnotherProjectShowsNothing(t *testing.T) {
 // Only a person signed in as themselves replicates. An application, an API key or
 // two of them made by one admin are one filer's work however many names they carry.
 func TestOnlyPeopleReplicate(t *testing.T) {
-	sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
-		quietDelivery(t)
-		for _, tc := range []struct {
-			name         string
-			first, other string
-			replicated   bool
-		}{
-			{"two applications", "app2", "app", false},
-			{"two keys", "key", "key2", false},
-			{"a key and a person", "key", "replicator", false},
-			{"a person and an application", "replicator", "app2", false},
-			{"an agent acting for a person and a person", "agent", "replicator", false},
-			{"two people", "harness", "replicator", true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		first, other string
+		replicated   bool
+	}{
+		{"two applications", "app2", "app", false},
+		{"two keys", "key", "key2", false},
+		{"a key and a person", "key", "replicator", false},
+		{"a person and an application", "replicator", "app2", false},
+		{"an agent acting for a person and a person", "agent", "replicator", false},
+		{"two people", "harness", "replicator", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sqltest.Engines(t, func(t *testing.T, _ sqltest.Open) {
+				quietDelivery(t)
 				app := mountThread(t)
 				studyAndRuns(t, app)
 				// Mallory's key files the candidate, so that no replicator is its filer.
@@ -523,6 +526,6 @@ func TestOnlyPeopleReplicate(t *testing.T) {
 				}
 				derivedFalse(t, cand, "was_replicated", "has a partner")
 			})
-		}
-	})
+		})
+	}
 }

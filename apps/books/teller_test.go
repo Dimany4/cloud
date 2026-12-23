@@ -8,13 +8,22 @@ package books
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"hanzo.ai/cloud/internal/sqltest"
 	"hanzo.ai/cloud/sdk/secret"
@@ -388,5 +397,66 @@ func TestTellerFailsClosedWhenNotLinked(t *testing.T) {
 	txns, next, err = tcNil.Fetch(ctx, "acme", "cursor-y")
 	if err != nil || len(txns) != 0 || next != "cursor-y" {
 		t.Fatalf("nil KMS must fail closed: rows=%d next=%q err=%v", len(txns), next, err)
+	}
+}
+
+func TestBuildTellerClientEnforcesStrictPQTLS13(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "teller-client"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	d, err := buildTellerClient(certPEM, keyPEM)
+	if err != nil {
+		t.Fatalf("buildTellerClient: %v", err)
+	}
+	hc, ok := d.(*http.Client)
+	if !ok {
+		t.Fatalf("expected *http.Client, got %T", d)
+	}
+	tr, ok := hc.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil {
+		t.Fatalf("expected *http.Transport with TLSClientConfig")
+	}
+	cfg := tr.TLSClientConfig
+	if cfg.MinVersion != tls.VersionTLS13 || cfg.MaxVersion != tls.VersionTLS13 {
+		t.Fatalf("expected TLS 1.3 only, got min=%#x max=%#x", cfg.MinVersion, cfg.MaxVersion)
+	}
+	wantCurves := []tls.CurveID{tls.MLKEM1024, tls.X25519MLKEM768}
+	if !slices.Equal(cfg.CurvePreferences, wantCurves) {
+		t.Fatalf("expected PQ CurvePreferences %v, got %v", wantCurves, cfg.CurvePreferences)
+	}
+
+	// Negative proof: a TLS 1.2-only server must be rejected.
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		MaxVersion: tls.VersionTLS12,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr.TLSClientConfig.RootCAs = srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	if _, err := hc.Get(srv.URL); err == nil {
+		t.Fatal("expected Teller client to reject TLS 1.2-only server")
 	}
 }

@@ -3,6 +3,7 @@ package datastore
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 )
 
@@ -62,35 +63,29 @@ const cloudUsageTableDDL = `
 	ORDER BY (timestamp, organization, user_id, id)
 	TTL timestamp + INTERVAL 2 YEAR`
 
-// cloudUsageColumnMigrations bring an ALREADY-EXISTING table up to the current
-// schema: CREATE TABLE IF NOT EXISTS is a no-op on a table created before these
-// columns were added, so each additive column also needs an idempotent
-// ADD COLUMN IF NOT EXISTS. Applied after the CREATE so both a fresh and a legacy
-// table converge on the same shape.
-var cloudUsageColumnMigrations = []string{
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS byo UInt8`,
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS fee_cents Int64`,
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS account String`,
-	// Nano-USD margin ledger (money-of-record): cost_nano = provider COGS,
-	// billed_nano = org debit, margin_nano = billed_nano − cost_nano. cost_cents
-	// is that ONE row rendered in cents; spend over a SET of rows comes from
-	// cost_nano through Spend, never from adding the renderings.
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS cost_nano Int64`,
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS billed_nano Int64`,
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS margin_nano Int64`,
-	// unpriced = 1 when the model had no configured price and billed at the default,
-	// so the honest "priced?" flag is queryable in the warehouse, not just the span.
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS unpriced UInt8`,
-	// project is the caller's org SUB-SCOPE (X-Project-Id); it lets the per-org
-	// metrics board narrow WITHIN an org by project. Additive: a pre-existing row
-	// carries '' (the org's default project == whole-org view).
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS project String`,
-	// cache_saved_nano is what the prompt cache took off a call's bill, written by
-	// the ai router from the price the call was billed at: its cache-read tokens at
-	// the input price less the same tokens at the cache-read price. A row written
-	// before the column carries 0, which is "not measured".
-	`ALTER TABLE hanzo.cloud_usage ADD COLUMN IF NOT EXISTS cache_saved_nano Int64`,
-}
+// cloudUsageColumnMigration brings an ALREADY-EXISTING table up to the current
+// schema in one replicated ALTER: CREATE TABLE IF NOT EXISTS is a no-op on a
+// table created before these columns were added, and Migrate inspects
+// system.columns to send only the absent clauses in a single ALTER (or nothing
+// when all are present).
+//
+// Columns:
+//   - byo, fee_cents, account
+//   - cost_nano, billed_nano, margin_nano: nano-USD margin ledger (money-of-record)
+//   - unpriced: 1 when the model had no configured price and billed at default
+//   - project: caller's org sub-scope (X-Project-Id)
+//   - cache_saved_nano: prompt-cache savings in nano-USD
+const cloudUsageColumnMigration = `
+ALTER TABLE hanzo.cloud_usage
+  ADD COLUMN IF NOT EXISTS byo UInt8,
+  ADD COLUMN IF NOT EXISTS fee_cents Int64,
+  ADD COLUMN IF NOT EXISTS account String,
+  ADD COLUMN IF NOT EXISTS cost_nano Int64,
+  ADD COLUMN IF NOT EXISTS billed_nano Int64,
+  ADD COLUMN IF NOT EXISTS margin_nano Int64,
+  ADD COLUMN IF NOT EXISTS unpriced UInt8,
+  ADD COLUMN IF NOT EXISTS project String,
+  ADD COLUMN IF NOT EXISTS cache_saved_nano Int64`
 
 // Spend is the spend of a SET of usage rows in whole US cents, and the ONE place
 // that answer is written. Every board that reports money — analytics, the admin
@@ -131,29 +126,40 @@ func Cents(nano string) string { return "intDiv(" + nano + " + 5000000, 10000000
 // CREATE TABLE against a database that does not exist fails.
 const createDatabase = `CREATE DATABASE IF NOT EXISTS hanzo`
 
-var cloudUsageReady atomic.Bool
+var (
+	cloudUsageMu    sync.Mutex
+	cloudUsageReady atomic.Bool
+
+	// Overridable hooks for unit tests.
+	cloudUsageIsUp = Ready
+	cloudUsageExec = Exec
+)
 
 // EnsureCloudUsage creates hanzo.cloud_usage if absent, then applies the additive
 // column migrations so a pre-existing table gains the newer columns. Only SUCCESS
 // latches, so a warehouse still connecting at boot is retried on the next call
-// rather than poisoned forever.
+// rather than poisoned forever. Serialized by cloudUsageMu so concurrent callers
+// at boot do not race DDL against a replicated warehouse.
 func EnsureCloudUsage(ctx context.Context) error {
 	if cloudUsageReady.Load() {
 		return nil
 	}
-	if !Ready() {
+	if !cloudUsageIsUp() {
 		return fmt.Errorf("datastore not connected")
 	}
-	if err := Exec(ctx, createDatabase); err != nil {
+	cloudUsageMu.Lock()
+	defer cloudUsageMu.Unlock()
+	if cloudUsageReady.Load() {
+		return nil
+	}
+	if err := cloudUsageExec(ctx, createDatabase); err != nil {
 		return fmt.Errorf("ensure database: %w", err)
 	}
-	if err := Exec(ctx, cloudUsageTableDDL); err != nil {
+	if err := cloudUsageExec(ctx, cloudUsageTableDDL); err != nil {
 		return err
 	}
-	for _, stmt := range cloudUsageColumnMigrations {
-		if err := Migrate(ctx, stmt); err != nil {
-			return err
-		}
+	if err := Migrate(ctx, cloudUsageColumnMigration); err != nil {
+		return err
 	}
 	cloudUsageReady.Store(true)
 	return nil

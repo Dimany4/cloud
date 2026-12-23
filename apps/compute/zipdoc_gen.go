@@ -125,6 +125,7 @@ func init() {
 	zip.Describe("hanzo.ai/cloud/apps/compute GET /v1/compute/fleet", zip.Doc{
 		Description: "Returns every compute unit the caller's org has, from every source, each\ncarrying its latest utilization: agent run-targets, the BYO machines that dialed\nin, attached BYO clusters and Visor-provisioned machines.\n\nA unit with a live snapshot of its own keeps it; the rest are overlaid from the\nutilization series, and only when the sample agrees about the SOURCE — two planes\ncould mint the same unit id, and a board must never show one machine's load on\nanother's row. BYO GPU units also carry their gpu-jobs queue depth. Every source\nis folded in independently: a broken one costs its own rows and nothing else.",
 		Fields: map[string]string{
+			"fleetBoard.degraded":  "Degraded identifies unavailable sources. Queue counts for BYO workers\nare unknown when the queue is listed here.",
 			"fleetBoard.units":     "Units is the union across sources — agent run-targets, BYO workers, BYO\nclusters and Visor machines — each row naming the source it came from.",
 			"fleetMetrics.at":      "At is when this reading was MEASURED, RFC 3339 in UTC — not when the board\nwas built. A console decides staleness by comparing it to now; the board\ndeliberately does not decide that for it.",
 			"fleetMetrics.gpuUtil": "GPUUtil is aggregate accelerator utilization as a FRACTION of 1 — 0.42 is\n42% busy, never 42. Across all of the unit's cards, not one of them.",
@@ -148,11 +149,13 @@ func init() {
 			"fleetUnit.spec":       "Spec is the unit's static capability. Absent when the source reported none —\nunknown capability, never a zeroed one.",
 			"fleetUnit.status":     "Status is liveness in the SOURCE's own vocabulary, because each plane decides\nit differently: a run-target's is derived from its heartbeat, a BYO worker's\nis online/offline on the 90s window, a BYO cluster's is \"attached\", and a\nVisor machine's is the provider's word for its lifecycle state.",
 			"fleetUnit.unit":       "Unit is the SOURCE's own id for this unit — a run-target id, a BYO worker id,\na Visor machine name — so a row links straight back to the face that owns it.\nIt is unique within a source, not across them: two planes may mint the same\nid, which is why (source, unit) together is the identity.",
+			"sourceFailure.reason": "Reason is a terse, log-safe summary — never the upstream's response body.",
+			"sourceFailure.source": "Source is the dependency that failed, named as an operator names it.",
 		},
 		Response: json.RawMessage(`{"units":[{"source":"byo","unit":"spark","kind":"worker","label":"spark","host":"spark","status":"online","spec":{"os":"linux","arch":"arm64","cpus":20,"gpus":1,"gpuModel":"NVIDIA GB10"},"metrics":{"gpuUtil":0.42,"at":"2026-07-27T09:00:00Z"},"sessions":0,"running":1,"queued":2}]}`),
 	})
 	zip.Describe("hanzo.ai/cloud/apps/compute GET /v1/compute/fleet/jobs", zip.Doc{
-		Description: "Returns the caller org's GPU queue (canonical \"gpu\" + rolling-upgrade\n\"gpu-jobs\"), each row tagged with the GPU it targets (empty = the shared any-GPU lane)\nand the node claiming it, optionally narrowed to one GPU's queue and/or one status.\n\nA job whose worker died — STARTED with an elapsed lease and not yet reclaimed —\nreads \"stalled\", not \"running\". Fail-soft: an unavailable tasks engine yields an\nempty queue rather than an error.",
+		Description: "Returns the caller org's GPU queue (canonical \"gpu\" + rolling-upgrade\n\"gpu-jobs\"), each row tagged with the GPU it targets (empty = the shared any-GPU lane)\nand the node claiming it, optionally narrowed to one GPU's queue and/or one status.\n\nA job whose worker died — STARTED with an elapsed lease and not yet reclaimed —\nreads \"stalled\". An incomplete queue read returns 503.",
 		Fields: map[string]string{
 			"gpuJob.attempt":       "Attempt is which try this is, counting from 1.",
 			"gpuJob.closeTime":     "CloseTime is when the job reached a terminal state, RFC 3339.",
@@ -623,13 +626,16 @@ func init() {
 			"GPU.name":               "Name is the accelerator model name as reported by the host or provider\n(e.g. \"NVIDIA H100 80GB\", \"NVIDIA GB10\", \"AMD Strix Halo\").",
 			"GPU.queued":             "Queued is how many jobs are currently waiting in this GPU or device's queue.",
 			"GPU.source":             "Source identifies the inventory plane this GPU came from: \"device\", \"byo\", or \"cloud\".",
-			"GPU.status":             "Status is the accelerator's operational state: \"idle\", \"busy\", or \"offline\".",
+			"GPU.status":             "Status is the accelerator's operational state: \"idle\", \"busy\", \"offline\", or\n\"unknown\" when a queue outage prevents confirming idleness.",
 			"GPU.utilization_pct":    "UtilizationPct is the latest observed GPU utilization percentage (0..100).\nOmitted when no live telemetry has been reported, never fabricated as 0.",
 			"gpuQuery.backend":       "Backend narrows results to one compute runtime backend (\"cuda\", \"rocm\", \"metal\", or \"vulkan\").",
 			"gpuQuery.device_id":     "DeviceID narrows results to GPUs hosted on one device (matched against device_id).",
 			"gpuQuery.idle":          "Idle, when true, returns only online GPUs that are currently idle (no active job, not busy).",
 			"gpuQuery.min_memory_gb": "MinMemoryGB returns only GPUs with at least this many GiB of reported memory.",
+			"orgGPUList.degraded":    "Degraded identifies unavailable sources. Queue counts and active jobs\nare unknown when the queue is listed here.",
 			"orgGPUList.gpus":        "GPUs is the caller org's physical accelerators matching the query filters,\none entry per physical card across linked devices, BYO workers, and cloud GPU machines.",
+			"sourceFailure.reason":   "Reason is a terse, log-safe summary — never the upstream's response body.",
+			"sourceFailure.source":   "Source is the dependency that failed, named as an operator names it.",
 		},
 		Response: json.RawMessage(`{"gpus":[{"id":"dev_0123456789abcdef0123456789abcdef:0","device_id":"dev_0123456789abcdef0123456789abcdef","index":0,"name":"NVIDIA H100 80GB","backend":"cuda","memory_gb":80,"status":"idle","queued":0,"source":"device"}]}`),
 	})
@@ -650,6 +656,7 @@ func init() {
 			"gpuDetail.active_job_id":         "ActiveJobID is the id of the GPU queue job currently running on this GPU or device.",
 			"gpuDetail.active_reservation":    "ActiveReservation is the exclusive reservation currently holding this device, when any.",
 			"gpuDetail.backend":               "Backend is the compute runtime backend (\"cuda\", \"rocm\", \"metal\", or \"vulkan\").",
+			"gpuDetail.degraded":              "Degraded identifies unavailable sources. Queue depth and active job\nare unknown when the queue is listed here.",
 			"gpuDetail.device":                "Device links back to the host /v1/devices record when hosted on a linked device.",
 			"gpuDetail.device_id":             "DeviceID is the /v1/devices identifier of the host device holding this GPU,\nor the host machine id for a cloud-provisioned GPU.",
 			"gpuDetail.hostname":              "Hostname is the human-readable display label of the host device or machine.",
@@ -660,7 +667,7 @@ func init() {
 			"gpuDetail.queue_depth":           "QueueDepth is the number of queued jobs targeting this GPU or its host device.",
 			"gpuDetail.queued":                "Queued is how many jobs are currently waiting in this GPU or device's queue.",
 			"gpuDetail.source":                "Source identifies the inventory plane this GPU came from: \"device\", \"byo\", or \"cloud\".",
-			"gpuDetail.status":                "Status is the accelerator's operational state: \"idle\", \"busy\", or \"offline\".",
+			"gpuDetail.status":                "Status is the accelerator's operational state: \"idle\", \"busy\", \"offline\", or\n\"unknown\" when a queue outage prevents confirming idleness.",
 			"gpuDetail.utilization_pct":       "UtilizationPct is the latest observed GPU utilization percentage (0..100).",
 			"gpuDeviceLink.execution_classes": "ExecutionClasses lists the host device's advertised execution classes.",
 			"gpuDeviceLink.fleet":             "Fleet reports whether the org owns this device (true) or an individual member owns it.",
@@ -684,11 +691,13 @@ func init() {
 			"gpuJob.type":                     "Type is the work being done (\"research.bench\", \"engine.serve\", \"studio.render\",\n\"fn.run\", \"hanzod.run\") — what the claiming worker has to be able to execute.",
 			"gpuJob.worker":                   "Worker is the node that actually CLAIMED the job. Empty while still waiting.",
 			"gpuRef.id":                       "ID is the physical GPU identifier (\"<device_id>:<index>\" or \"<device_id>\"), bound from the URL path.",
+			"sourceFailure.reason":            "Reason is a terse, log-safe summary — never the upstream's response body.",
+			"sourceFailure.source":            "Source is the dependency that failed, named as an operator names it.",
 		},
 		Response: json.RawMessage(`{"id":"dev_0123456789abcdef0123456789abcdef:0","device_id":"dev_0123456789abcdef0123456789abcdef","index":0,"name":"NVIDIA H100 80GB","backend":"cuda","memory_gb":80,"status":"idle","queued":0,"queue_depth":0}`),
 	})
 	zip.Describe("hanzo.ai/cloud/apps/compute GET /v1/gpus/queue", zip.Doc{
-		Description: "Returns the caller org's unified GPU queue across canonical \"gpu\"\nand legacy rolling-upgrade \"gpu-jobs\", filterable by ?gpu=, ?device_id=, and ?status=.",
+		Description: "Returns the caller org's unified GPU queue across canonical \"gpu\"\nand legacy rolling-upgrade \"gpu-jobs\", filterable by ?gpu=, ?device_id=, and ?status=.\nReturns 503 if either namespace cannot be read in full.",
 		Fields: map[string]string{
 			"gpuJob.attempt":           "Attempt is which try this is, counting from 1.",
 			"gpuJob.closeTime":         "CloseTime is when the job reached a terminal state, RFC 3339.",

@@ -45,7 +45,7 @@ const (
 
 	// defaultRunnerImage is the pinned runner container image used out of the
 	// box when no live admin.hanzo.ai override (or cluster manifest pin) is set.
-	defaultRunnerImage = "oci.hanzo.ai/hanzoai/git-runner:4"
+	defaultRunnerImage = "oci.hanzo.ai/hanzoai/git-runner:9.2.2"
 
 	// defaultSitesHost is the canonical apex domain under which deployed apps
 	// receive their default HTTPS hostname (<slug>.<sitesHost>).

@@ -164,7 +164,7 @@ func bankImportHandler(s *cloud.Service[*state], c *zip.Ctx) error {
 	tally, err := s.State.mapBank(c.Context(), org, sandboxQuery(c), txns)
 	if err != nil {
 		s.State.log.Warn("books bank import failed", "org", org, "err", err)
-		return zip.Errorf(http.StatusBadGateway, "bank import failed")
+		return zip.Errorf(http.StatusBadGateway, "bank import failed: %v", err)
 	}
 	return booksJSON(c, tally)
 }
@@ -185,7 +185,7 @@ func (o booksOps) syncBank(ctx context.Context, _ *syncIn) (*BankTally, error) {
 	tally, err := o.s.State.syncBank(ctx, org, sandboxFrom(ctx))
 	if err != nil {
 		o.s.State.log.Warn("books bank sync failed", "org", org, "err", err)
-		return nil, zip.Errorf(http.StatusBadGateway, "bank sync failed")
+		return nil, zip.Errorf(http.StatusBadGateway, "bank sync failed: %v", err)
 	}
 	return &tally, nil
 }

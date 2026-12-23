@@ -89,7 +89,7 @@ require (
 	hanzo.ai/backoff v0.1.0
 	hanzo.ai/base v1.5.114-0.20261220064010-c4ab521e3122
 	hanzo.ai/cek v0.2.13-0.20261220063739-d68ae1ff9ba9
-	hanzo.ai/ci v1.0.134-0.20261114032131-e71377ee80a3
+	hanzo.ai/ci v1.0.134
 	hanzo.ai/commerce v1.50.299
 	hanzo.ai/dbx v1.17.6
 	hanzo.ai/decimal v0.1.3
@@ -104,7 +104,7 @@ require (
 	hanzo.ai/money v0.2.6
 	hanzo.ai/namespace v1.2.1
 	hanzo.ai/o11y v1.5.109
-	hanzo.ai/orm v0.6.52
+	hanzo.ai/orm v0.6.54
 	hanzo.ai/outbound v1.0.1
 	hanzo.ai/pubsub v1.5.7
 	hanzo.ai/reward v0.1.10
@@ -112,7 +112,7 @@ require (
 	// imports no subsystem, and this require does not change what cmd/cloud links.
 	hanzo.ai/s3 v1.0.50
 	hanzo.ai/sqlite v0.5.12
-	hanzo.ai/tasks v1.53.22
+	hanzo.ai/tasks v1.53.24-0.20261222095041-24d465086d07
 	hanzo.ai/ttl v0.1.0
 	hanzo.ai/types v0.1.2
 	hanzo.ai/vfs v0.7.3

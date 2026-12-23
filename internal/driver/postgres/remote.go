@@ -69,6 +69,10 @@ func (remoteDriver) Open(string) (driver.Conn, error) {
 	return nil, errors.New("postgres: a session connection opens through its connector")
 }
 
+// IsPostgres lets hanzo.ai/orm detect PostgreSQL over the host-session proxy
+// without importing pgx into plugin children.
+func (remoteDriver) IsPostgres() bool { return true }
+
 type remoteConnector struct {
 	kind   int64
 	schema string

@@ -151,7 +151,7 @@ func runDatastoreBackup(ctx context.Context, raw json.RawMessage) (string, error
 			dbClauses = append(dbClauses, "DATABASE `"+db+"`")
 		}
 		s3Target := fmt.Sprintf("%s/%s/%s%s.tar", cfg.S3URL, cfg.Bucket, prefix, target)
-		stmt := fmt.Sprintf("BACKUP %s TO S3('%s', '%s', '%s') SETTINGS allow_s3_native_copy=0, max_backup_bandwidth=30000000",
+		stmt := fmt.Sprintf("BACKUP %s TO S3('%s', '%s', '%s') SETTINGS allow_s3_native_copy=0, max_backup_bandwidth=30000000, archive_adaptive_buffer_max_size_bytes=268435456, max_execution_time=0",
 			strings.Join(dbClauses, ", "),
 			escapeSingleQuote(s3Target),
 			escapeSingleQuote(ak),

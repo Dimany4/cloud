@@ -538,3 +538,71 @@ func TestConcurrentSessionCreatesSerializePerPersonAndThread(t *testing.T) {
 		t.Fatalf("max concurrent startCellDaemon calls for same cell = %d, want 1", got)
 	}
 }
+
+// TestFreePlanDevLeaseFallsBackToScratch proves that a Free-plan / $0-wallet
+// user who cannot pay for a persistent project disk automatically falls back to
+// an ephemeral scratch dev lease (Project == "") so apps/sandbox's Free-tier
+// daily allowance applies — while enforced spend caps (`spend_cap_exceeded`)
+// and exhausted free allowances still refuse 402 untouched.
+func TestFreePlanDevLeaseFallsBackToScratch(t *testing.T) {
+	t.Run("wallet short falls back to scratch dev lease", func(t *testing.T) {
+		p := planetest.ServeSandboxes(t)
+		var projects []string
+		p.LeaseIns = func(in client.LeaseIn) { projects = append(projects, in.Project) }
+		p.LeaseErr = func(in client.LeaseIn) error {
+			if in.Project != "" {
+				return zip.Errorf(http.StatusPaymentRequired, "a dev lease costs 34 cents for its first hour and this wallet holds 0")
+			}
+			return nil
+		}
+		app := mount(t)
+		s := open(t, app, "u_free", "")
+		if s.ID == "" || s.Sandbox != s.ID {
+			t.Fatalf("session %+v: expected valid scratch cell", s)
+		}
+		if len(projects) != 2 || projects[0] == "" || projects[1] != "" {
+			t.Fatalf("lease attempts = %q, want [persistent-project, \"\"]", projects)
+		}
+	})
+
+	t.Run("spend cap exceeded does not fall back to scratch", func(t *testing.T) {
+		p := planetest.ServeSandboxes(t)
+		var attempts int
+		p.LeaseIns = func(client.LeaseIn) { attempts++ }
+		p.LeaseErr = func(client.LeaseIn) error {
+			return &zip.HTTPError{
+				Status: http.StatusPaymentRequired,
+				Code:   "spend_cap_exceeded",
+				Msg:    "spend cap reached",
+			}
+		}
+		app := mount(t)
+		code, b := as(t, app, "u_capped", http.MethodPost, "/v1/dev/sessions", "")
+		if code != http.StatusPaymentRequired || !strings.Contains(string(b), "spend cap") {
+			t.Fatalf("got %d %s, want 402 spend cap", code, b)
+		}
+		if attempts != 1 {
+			t.Fatalf("lease attempts = %d, want 1 (never bypass spend_cap_exceeded)", attempts)
+		}
+	})
+
+	t.Run("exhausted free allowance still returns 402", func(t *testing.T) {
+		p := planetest.ServeSandboxes(t)
+		var projects []string
+		p.LeaseIns = func(in client.LeaseIn) { projects = append(projects, in.Project) }
+		p.LeaseErr = func(in client.LeaseIn) error {
+			if in.Project != "" {
+				return zip.Errorf(http.StatusPaymentRequired, "a dev lease costs 34 cents for its first hour and this wallet holds 0")
+			}
+			return zip.Errorf(http.StatusPaymentRequired, "a dev lease costs 34 cents for its first hour and this wallet holds 0, and its 20 free sandboxes this day are used; top up to lease more")
+		}
+		app := mount(t)
+		code, b := as(t, app, "u_exhausted", http.MethodPost, "/v1/dev/sessions", "")
+		if code != http.StatusPaymentRequired || !strings.Contains(string(b), "20 free sandboxes") {
+			t.Fatalf("got %d %s, want 402 free allowance exhausted", code, b)
+		}
+		if len(projects) != 2 || projects[0] == "" || projects[1] != "" {
+			t.Fatalf("lease attempts = %q, want [persistent-project, \"\"]", projects)
+		}
+	})
+}

@@ -472,3 +472,31 @@ func TestBrokerPurePQTLSRejectsClassicalCurves(t *testing.T) {
 		t.Fatalf("expected strictly [MLKEM1024], got %v", pure.CurvePreferences)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestZTLoopbackHostTransportRewritesZTHostHeader(t *testing.T) {
+	var seenHost, seenURLHost string
+	rt := &ztLoopbackHostTransport{
+		base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenHost = r.Host
+			seenURLHost = r.URL.Host
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+		}),
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://hanzod-ha.zt:3690/v1/ha/leases?key=%2Fhanzo%2Fha%2Fpubsub%2Fleader", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if _, err := rt.RoundTrip(req); err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	if seenHost != "127.0.0.1:3690" {
+		t.Fatalf("expected Host 127.0.0.1:3690, got %q", seenHost)
+	}
+	if seenURLHost != "hanzod-ha.zt:3690" {
+		t.Fatalf("expected URL.Host preserved as hanzod-ha.zt:3690, got %q", seenURLHost)
+	}
+}

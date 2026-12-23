@@ -83,11 +83,21 @@ func putBytesVerified(ctx context.Context, store object.Store, bucket, key strin
 	wantHex := hex.EncodeToString(sum[:])
 	wantSize := int64(len(data))
 
-	if _, err := store.Put(ctx, bucket, key, bytes.NewReader(data), wantSize, object.Put{
-		ContentType: contentType,
-		Meta:        map[string]string{"sha256": wantHex},
-	}); err != nil {
-		return "", 0, fmt.Errorf("put %s/%s: %w", bucket, key, err)
+	var putErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, putErr = store.Put(ctx, bucket, key, bytes.NewReader(data), wantSize, object.Put{
+			ContentType: contentType,
+			Meta:        map[string]string{"sha256": wantHex},
+		}); putErr == nil {
+			break
+		}
+		if ctx.Err() != nil || attempt == 2 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Second)
+	}
+	if putErr != nil {
+		return "", 0, fmt.Errorf("put %s/%s: %w", bucket, key, putErr)
 	}
 	if err := verifyStoredObject(ctx, store, bucket, key, wantHex, wantSize); err != nil {
 		_ = store.Remove(ctx, bucket, key)
@@ -118,14 +128,23 @@ func putFileVerified(ctx context.Context, store object.Store, bucket, key, path,
 		return "", 0, fmt.Errorf("hash %s: %w", path, err)
 	}
 	wantHex := hex.EncodeToString(h.Sum(nil))
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		_ = f.Close()
-		return "", 0, fmt.Errorf("rewind %s: %w", path, err)
+	var putErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			_ = f.Close()
+			return "", 0, fmt.Errorf("rewind %s: %w", path, err)
+		}
+		if _, putErr = store.Put(ctx, bucket, key, f, wantSize, object.Put{
+			ContentType: contentType,
+			Meta:        map[string]string{"sha256": wantHex},
+		}); putErr == nil {
+			break
+		}
+		if ctx.Err() != nil || attempt == 2 {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Second)
 	}
-	_, putErr := store.Put(ctx, bucket, key, f, wantSize, object.Put{
-		ContentType: contentType,
-		Meta:        map[string]string{"sha256": wantHex},
-	})
 	_ = f.Close()
 	if putErr != nil {
 		return "", 0, fmt.Errorf("put %s/%s: %w", bucket, key, putErr)

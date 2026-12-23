@@ -438,6 +438,11 @@ func startEmbeddedQuasarHA(ns *server.Server, opts *server.Options, clustered bo
 	for _, ep := range endpoints {
 		if _, isZT := cloudzt.ServiceName(ep); isZT || strings.Contains(ep, cloudzt.Suffix) {
 			httpClient = cloudzt.HTTPClient(defaultHanzodRPCTimeout)
+			base := httpClient.Transport
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			httpClient.Transport = &ztLoopbackHostTransport{base: base}
 			break
 		}
 	}
@@ -455,7 +460,7 @@ func startEmbeddedQuasarHA(ns *server.Server, opts *server.Options, clustered bo
 	}
 
 	podName := cmp.Or(strings.TrimSpace(os.Getenv("POD_NAME")), strings.TrimSpace(os.Getenv("CLOUD_POD_NAME")))
-	podNS := strings.TrimSpace(os.Getenv("POD_NAMESPACE"))
+	podNS := cmp.Or(strings.TrimSpace(os.Getenv("CLOUD_PUBSUB_HA_POD_NAMESPACE")), strings.TrimSpace(os.Getenv("POD_NAMESPACE")))
 	labelKey := cmp.Or(strings.TrimSpace(os.Getenv("CLOUD_PUBSUB_HA_K8S_LABEL_KEY")), quasarha.DefaultK8sLabelKey)
 	var labeler *quasarha.PodRoleLabeler
 	if podName != "" && podNS != "" {
@@ -532,6 +537,26 @@ func startEmbeddedQuasarHA(ns *server.Server, opts *server.Options, clustered bo
 		sup.Close()
 		store.Close()
 	}, nil
+}
+
+// ztLoopbackHostTransport rewrites the HTTP Host header to loopback for *.zt
+// requests tunneled to hanzod's loopback-only HTTP listener (:3690), while
+// keeping req.URL.Host intact so sdk/zt.HTTPTransport dials the ZT service.
+type ztLoopbackHostTransport struct {
+	base http.RoundTripper
+}
+
+func (t *ztLoopbackHostTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL != nil && strings.HasSuffix(strings.ToLower(req.URL.Hostname()), cloudzt.Suffix) {
+		clone := req.Clone(req.Context())
+		if port := req.URL.Port(); port != "" {
+			clone.Host = net.JoinHostPort("127.0.0.1", port)
+		} else {
+			clone.Host = "127.0.0.1"
+		}
+		return t.base.RoundTrip(clone)
+	}
+	return t.base.RoundTrip(req)
 }
 
 // defaultServerName derives a unique NATS server name per pod or brand.

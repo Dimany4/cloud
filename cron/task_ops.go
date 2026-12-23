@@ -68,7 +68,7 @@ type gitStandbyCheckpoint struct {
 // loop (which spawned 288 pods/day). With ds/git object storage natively on
 // 3-node sts/s3 (s3://git via s3-ha:9005, 0s RPO) and metadata on 3-node
 // sts/sql (sql-ha:5435), this in-process task verifies ds/git writer + standby
-// HA health, verifies s3://git reachability, probes Forge /api/v1/version,
+// HA health, verifies s3://git reachability, probes Forge /v1/version,
 // writes a SHA-256 verified HA checkpoint to s3://hanzo-git-backups/standby/,
 // and sweeps any stale terminal cron.hanzo.ai/name K8s Jobs.
 func runGitStandbySync(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -161,7 +161,7 @@ func runGitStandbySync(ctx context.Context, raw json.RawMessage) (string, error)
 
 // ── git-backup ───────────────────────────────────────────────────────────
 
-// runGitBackup verifies Factory (s3://git object storage + Forge /api/v1/version),
+// runGitBackup verifies Factory (s3://git object storage + Forge /v1/version),
 // computes a SHA-256 catalog manifest of s3://git objects, uploads a verified
 // gzipped snapshot to s3://hanzo-git-backups/snapshots/, and writes admin status.
 func runGitBackup(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -247,11 +247,11 @@ type qualifyParams struct {
 }
 
 var defaultQualifyTargets = []qualifyTarget{
-	{Name: "hanzo_web", URL: "https://hanzo.ai"},
+	{Name: "hanzo_iam", URL: "https://hanzo.ai/.well-known/openid-configuration"},
 	{Name: "api_health", URL: "https://api.hanzo.ai/v1/health", ExpectJSONStatus: "ok"},
 	{Name: "git_forge", URL: "https://git.hanzo.ai"},
 	{Name: "platform_ai", URL: "https://platform.hanzo.ai"},
-	{Name: "hanzo_login", URL: "https://hanzo.ai/login"},
+	{Name: "console_ai", URL: "https://console.hanzo.ai"},
 }
 
 type qualifyCheckResult struct {
@@ -365,7 +365,7 @@ func probeQualifyTarget(ctx context.Context, t qualifyTarget, slaMS int64) quali
 }
 
 func probeForgeVersion(ctx context.Context, forgeURL string) (string, error) {
-	u := strings.TrimRight(forgeURL, "/") + "/api/v1/version"
+	u := strings.TrimRight(forgeURL, "/") + "/v1/version"
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, u, nil)

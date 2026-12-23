@@ -1,6 +1,7 @@
 package ci
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -235,8 +236,13 @@ func newForge(t *testing.T) *gitd {
 // ServiceAccount token, and the IAM that exchanges it for a forge bearer.
 func workload(t *testing.T) {
 	t.Helper()
-	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write([]byte(`{"access_token":"ey.test.bearer","expires_in":3600}`))
+	iam := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		res := r.Form.Get("resource")
+		claims, _ := json.Marshal(map[string]any{"aud": []string{res}, "type": "application"})
+		enc := base64.RawURLEncoding
+		tok := enc.EncodeToString([]byte(`{"alg":"RS256"}`)) + "." + enc.EncodeToString(claims) + "." + enc.EncodeToString([]byte("sig"))
+		_, _ = w.Write([]byte(`{"access_token":"` + tok + `","expires_in":3600}`))
 	}))
 	t.Cleanup(iam.Close)
 	file := filepath.Join(t.TempDir(), "token")

@@ -126,6 +126,15 @@ func TestKVBackupInProcess(t *testing.T) {
 	if st == nil || st.SHA256 == "" || st.Bytes <= 0 {
 		t.Fatalf("stored status = %+v", st)
 	}
+	for _, raw := range []string{"kv://user:pass@kv-ha:6381/0", "redis://user:pass@kv-ha:6381/0"} {
+		opt, err := parseBackupKVURL(raw)
+		if err != nil {
+			t.Fatalf("parseBackupKVURL(%q): %v", raw, err)
+		}
+		if opt.Addr != "kv-ha:6381" {
+			t.Fatalf("parseBackupKVURL(%q) Addr = %q, want kv-ha:6381", raw, opt.Addr)
+		}
+	}
 }
 
 func TestDatastoreBackupVerifyAndFreshFull(t *testing.T) {
@@ -229,9 +238,11 @@ func TestS3BackupInProcess(t *testing.T) {
 	t.Cleanup(func() { openBackupStore = oldStore })
 
 	ctx := context.Background()
+	_ = store.Ensure(ctx, "uploads")
+	_, _ = store.Put(ctx, "uploads", "blobs/abc", strings.NewReader("payload-123"), 11, object.Put{})
+	_, _ = store.Put(ctx, "uploads", ".uploads/tmp", strings.NewReader("skip-me"), 7, object.Put{})
 	_ = store.Ensure(ctx, "git")
-	_, _ = store.Put(ctx, "git", "blobs/abc", strings.NewReader("payload-123"), 11, object.Put{})
-	_, _ = store.Put(ctx, "git", ".uploads/tmp", strings.NewReader("skip-me"), 7, object.Put{})
+	_, _ = store.Put(ctx, "git", "objects/pack", strings.NewReader("owned-by-git-backup"), 19, object.Put{})
 	_ = store.Ensure(ctx, "buildcache")
 	_, _ = store.Put(ctx, "buildcache", "layer", strings.NewReader("cache"), 5, object.Put{})
 
@@ -259,6 +270,10 @@ func TestGitStandbySyncGitBackupAndSyntheticQualify(t *testing.T) {
 	_, _ = store.Put(ctx, "git", "packages/img", strings.NewReader("oci-layer"), 9, object.Put{})
 
 	forgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/version" {
+			http.NotFound(w, r)
+			return
+		}
 		_, _ = w.Write([]byte(`{"version":"1.28.8"}`))
 	}))
 	defer forgeSrv.Close()

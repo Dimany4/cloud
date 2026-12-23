@@ -266,6 +266,10 @@ CREATE TABLE IF NOT EXISTS %s (
   model        LowCardinality(String),
   input        String,
   output       String,
+  run_id       String,
+  study_id     String,
+  benchmark_id LowCardinality(String),
+  candidate_id String,
   start_time   DateTime64(3, 'UTC'),
   end_time     DateTime64(3, 'UTC'),
   ts           DateTime64(3, 'UTC')
@@ -285,6 +289,10 @@ CREATE TABLE IF NOT EXISTS %s (
   value        Float64,
   string_value String,
   comment      String,
+  run_id       String,
+  study_id     String,
+  benchmark_id LowCardinality(String),
+  candidate_id String,
   ts           DateTime64(3, 'UTC')
 ) ENGINE = MergeTree
 PARTITION BY toYYYYMM(ts)
@@ -297,23 +305,27 @@ ORDER BY (org, name, run_name, ts, id)`, t.table("eval_scores")),
 	}
 	// Additive migrations: CREATE TABLE IF NOT EXISTS is a no-op on a table made
 	// before these columns, so each attribution and RunRef column also needs an
-	// idempotent ADD COLUMN IF NOT EXISTS. Kept in lockstep with the DDL and INSERT.
+	// idempotent ADD COLUMN IF NOT EXISTS. Combined into one statement per table
+	// so datastore.Migrate issues at most one replicated ALTER per table instead
+	// of rapid-fire single-column ALTERs (ClickHouse code 517, hanzo-inc/cloud#1451).
 	et := t.table("eval_traces")
 	es := t.table("eval_scores")
 	migrations := []string{
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS project LowCardinality(String)",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS session_id String",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS api_key_hash String",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS run_id String",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS study_id String",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS benchmark_id LowCardinality(String)",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS candidate_id String",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS start_time DateTime64(3, 'UTC')",
-		"ALTER TABLE " + et + " ADD COLUMN IF NOT EXISTS end_time DateTime64(3, 'UTC')",
-		"ALTER TABLE " + es + " ADD COLUMN IF NOT EXISTS run_id String",
-		"ALTER TABLE " + es + " ADD COLUMN IF NOT EXISTS study_id String",
-		"ALTER TABLE " + es + " ADD COLUMN IF NOT EXISTS benchmark_id LowCardinality(String)",
-		"ALTER TABLE " + es + " ADD COLUMN IF NOT EXISTS candidate_id String",
+		"ALTER TABLE " + et + "\n" +
+			"  ADD COLUMN IF NOT EXISTS project LowCardinality(String),\n" +
+			"  ADD COLUMN IF NOT EXISTS session_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS api_key_hash String,\n" +
+			"  ADD COLUMN IF NOT EXISTS run_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS study_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS benchmark_id LowCardinality(String),\n" +
+			"  ADD COLUMN IF NOT EXISTS candidate_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS start_time DateTime64(3, 'UTC'),\n" +
+			"  ADD COLUMN IF NOT EXISTS end_time DateTime64(3, 'UTC')",
+		"ALTER TABLE " + es + "\n" +
+			"  ADD COLUMN IF NOT EXISTS run_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS study_id String,\n" +
+			"  ADD COLUMN IF NOT EXISTS benchmark_id LowCardinality(String),\n" +
+			"  ADD COLUMN IF NOT EXISTS candidate_id String",
 	}
 	for _, ddl := range migrations {
 		if err := datastore.Migrate(ctx, ddl); err != nil {

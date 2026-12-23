@@ -121,7 +121,11 @@ func (cl *legacyVisorBackend) call(c *zip.Ctx, method, path, query string, body 
 		return zip.Errorf(http.StatusBadGateway, "visor: decode envelope: %v", err)
 	}
 	if env.Status != "" && env.Status != "ok" {
-		return zip.Errorf(http.StatusBadGateway, "visor: %s", cmp.Or(strings.TrimSpace(env.Msg), "upstream error"))
+		msg := cmp.Or(strings.TrimSpace(env.Msg), "upstream error")
+		if isVisorNotFound(msg) {
+			return zip.ErrNotFound("visor: " + msg)
+		}
+		return zip.Errorf(http.StatusBadGateway, "visor: %s", msg)
 	}
 	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		if err := json.Unmarshal(env.Data, out); err != nil {
@@ -148,6 +152,22 @@ func (cl *legacyVisorBackend) op(c *zip.Ctx, method, path, query string, body an
 func notFound(err error) bool {
 	var he *zip.HTTPError
 	return errors.As(err, &he) && he.Status == http.StatusNotFound
+}
+
+// isVisorNotFound recognizes Visor's HTTP 200 error-envelope phrasing for a
+// missing resource (for example "no machine evo in hanzo" or "machine not found")
+// so callers can map it to 404 instead of 502 bad_gateway (hanzo-inc/cloud#1443).
+func isVisorNotFound(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if strings.Contains(lower, "not found") || strings.Contains(lower, "does not exist") {
+		return true
+	}
+	for _, prefix := range []string{"no machine ", "no cluster ", "no pool ", "no node "} {
+		if strings.HasPrefix(lower, prefix) && strings.Contains(lower, " in ") {
+			return true
+		}
+	}
+	return false
 }
 
 func authorize(req *http.Request, c *zip.Ctx) {
