@@ -392,14 +392,16 @@ func (w writer) writeBatch(ctx context.Context, msgs []message) error {
 	if len(msgs) == 0 {
 		return nil
 	}
+	for _, m := range msgs {
+		if strings.TrimSpace(m.Org) == "" {
+			return fmt.Errorf("refusing an unattributed %s fact (id %q)", w.signal, m.ID)
+		}
+	}
 	if err := warehouseBreaker.Allow(); err != nil {
 		return err
 	}
 	args := make([]any, 0, len(msgs)*len(w.table.columns))
 	for _, m := range msgs {
-		if strings.TrimSpace(m.Org) == "" {
-			return fmt.Errorf("refusing an unattributed %s fact (id %q)", w.signal, m.ID)
-		}
 		args = append(args, w.table.args(m)...)
 	}
 	if err := warehouseExec(ctx, w.table.statementN(len(msgs)), args...); err != nil {

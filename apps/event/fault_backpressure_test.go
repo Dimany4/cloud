@@ -92,3 +92,37 @@ func TestWarehouseWriterBreakerBoundsClickHouseOverload(t *testing.T) {
 		t.Fatalf("expected 10 successful post-recovery execs (total 11), got %d", hits)
 	}
 }
+
+func TestWarehouseUnattributedBatchDoesNotWedgeHalfOpenBreaker(t *testing.T) {
+	now := time.Unix(1_790_000_000, 0)
+	prevExec := warehouseExec
+	prevBreaker := warehouseBreaker
+	t.Cleanup(func() {
+		warehouseExec = prevExec
+		warehouseBreaker = prevBreaker
+	})
+
+	warehouseBreaker = dsdriver.NewBreaker(dsdriver.BreakerConfig{
+		BaseCooldown: 1 * time.Second,
+		MaxCooldown:  10 * time.Second,
+		ProbeTimeout: 30 * time.Second,
+		JitterRatio:  0,
+		LogInterval:  10 * time.Second,
+		Now:          func() time.Time { return now },
+	})
+	warehouseExec = func(_ context.Context, _ string, _ ...any) error { return nil }
+
+	warehouseBreaker.RecordFailure(errors.New("connection refused"))
+	now = now.Add(2 * time.Second)
+
+	w := writer{signal: signalAct, table: occurrence}
+	bad := []message{{Signal: string(signalAct), Org: "   ", Time: time.Now().UTC(), ID: "bad", Name: "x"}}
+	if err := w.writeBatch(context.Background(), bad); err == nil {
+		t.Fatal("expected unattributed fact error")
+	}
+
+	good := []message{{Signal: string(signalAct), Org: "acme", Time: time.Now().UTC(), ID: "good", Name: "ok"}}
+	if err := w.writeBatch(context.Background(), good); err != nil {
+		t.Fatalf("expected valid batch to proceed immediately after unattributed refusal, got %v", err)
+	}
+}

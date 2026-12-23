@@ -75,3 +75,71 @@ func TestBreakerTripsAndRecoversWithRateLimitedLogging(t *testing.T) {
 		t.Fatalf("expected closed breaker after RecordSuccess, got %v", err)
 	}
 }
+
+func TestBreakerReleasesHalfOpenProbeOnNonAvailabilityError(t *testing.T) {
+	now := time.Unix(1_790_000_000, 0)
+	b := NewBreaker(BreakerConfig{
+		BaseCooldown: 1 * time.Second,
+		MaxCooldown:  10 * time.Second,
+		ProbeTimeout: 30 * time.Second,
+		JitterRatio:  0,
+		LogInterval:  10 * time.Second,
+		Now:          func() time.Time { return now },
+	})
+
+	overloadErr := errors.New("connection refused")
+	b.RecordFailure(overloadErr)
+
+	now = now.Add(2 * time.Second)
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected half-open probe admitted, got %v", err)
+	}
+
+	// Non-availability error must release the half-open slot without tripping.
+	tripped, _, _, cd := b.RecordFailure(errors.New("code: 47, unknown identifier"))
+	if tripped || cd != 0 {
+		t.Fatalf("non-availability error must not trip breaker: tripped=%v cd=%s", tripped, cd)
+	}
+
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected immediate re-admission after non-availability error in half-open, got %v", err)
+	}
+	b.RecordSuccess()
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected closed breaker after RecordSuccess, got %v", err)
+	}
+}
+
+func TestBreakerHalfOpenProbeExpiresAfterTimeout(t *testing.T) {
+	now := time.Unix(1_790_000_000, 0)
+	b := NewBreaker(BreakerConfig{
+		BaseCooldown: 1 * time.Second,
+		MaxCooldown:  10 * time.Second,
+		ProbeTimeout: 5 * time.Second,
+		JitterRatio:  0,
+		LogInterval:  10 * time.Second,
+		Now:          func() time.Time { return now },
+	})
+
+	b.RecordFailure(errors.New("connection refused"))
+
+	now = now.Add(2 * time.Second)
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected first half-open probe admitted, got %v", err)
+	}
+
+	// Simulate panic/early return: probe neither calls RecordSuccess nor RecordFailure.
+	var openErr *ErrBreakerOpen
+	if err := b.Allow(); !errors.As(err, &openErr) {
+		t.Fatalf("expected concurrent caller blocked before ProbeTimeout, got %v", err)
+	}
+
+	now = now.Add(6 * time.Second)
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected stuck half-open probe to expire after ProbeTimeout, got %v", err)
+	}
+	b.RecordSuccess()
+	if err := b.Allow(); err != nil {
+		t.Fatalf("expected closed breaker after recovery, got %v", err)
+	}
+}

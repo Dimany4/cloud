@@ -23,6 +23,7 @@ import (
 type BreakerConfig struct {
 	BaseCooldown time.Duration
 	MaxCooldown  time.Duration
+	ProbeTimeout time.Duration
 	JitterRatio  float64
 	LogInterval  time.Duration
 	Now          func() time.Time
@@ -32,6 +33,7 @@ func defaultBreakerConfig() BreakerConfig {
 	return BreakerConfig{
 		BaseCooldown: 1 * time.Second,
 		MaxCooldown:  30 * time.Second,
+		ProbeTimeout: 30 * time.Second,
 		JitterRatio:  0.25,
 		LogInterval:  10 * time.Second,
 		Now:          time.Now,
@@ -68,6 +70,9 @@ func NewBreaker(cfg BreakerConfig) *Breaker {
 	if cfg.MaxCooldown < cfg.BaseCooldown {
 		cfg.MaxCooldown = max(def.MaxCooldown, cfg.BaseCooldown)
 	}
+	if cfg.ProbeTimeout <= 0 {
+		cfg.ProbeTimeout = def.ProbeTimeout
+	}
 	if cfg.JitterRatio < 0 || cfg.JitterRatio > 0.9 {
 		cfg.JitterRatio = def.JitterRatio
 	}
@@ -84,6 +89,7 @@ func NewBreaker(cfg BreakerConfig) *Breaker {
 			BaseCooldown:      cfg.BaseCooldown,
 			MaxCooldown:       cfg.MaxCooldown,
 			MinCooldown:       100 * time.Millisecond,
+			ProbeTimeout:      cfg.ProbeTimeout,
 			HalfOpenRetryWait: 250 * time.Millisecond,
 			JitterRatio:       cfg.JitterRatio,
 			MaxShift:          10,
@@ -154,6 +160,7 @@ func (b *Breaker) RecordFailure(err error) (tripped bool, shouldLog bool, suppre
 	now := b.cfg.Now()
 
 	if !IsAvailabilityError(err) {
+		b.core.ReleaseProbe()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		return false, b.canLogLocked(now), b.takeSuppressedLocked(), 0
