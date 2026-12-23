@@ -434,26 +434,54 @@ func startEmbeddedQuasarHA(ns *server.Server, opts *server.Options, clustered bo
 
 	slogger := slog.Default().With("subsystem", "pubsub-quasarha")
 
-	var httpClient *http.Client
+	useZAP := false
 	for _, ep := range endpoints {
-		if _, isZT := cloudzt.ServiceName(ep); isZT || strings.Contains(ep, cloudzt.Suffix) {
-			httpClient = cloudzt.HTTPClient(defaultHanzodRPCTimeout)
-			base := httpClient.Transport
-			if base == nil {
-				base = http.DefaultTransport
-			}
-			httpClient.Transport = &ztLoopbackHostTransport{base: base}
+		lep := strings.ToLower(strings.TrimSpace(ep))
+		if strings.HasPrefix(lep, "zap+pq://") || strings.HasPrefix(lep, "zap+purepq://") || strings.HasPrefix(lep, "zap://") || strings.HasSuffix(lep, ":9182") {
+			useZAP = true
 			break
 		}
 	}
 
+	var (
+		httpClient *http.Client
+		storeTLS   *tls.Config
+	)
+	if useZAP {
+		cfg, err := quasarha.LoadPQTLSConfig(resolveBrokerTLSFiles())
+		if err != nil {
+			return nil, fmt.Errorf("pubsub quasarha Pure-PQ ZAP TLS: %w", err)
+		}
+		cfg.ServerName = cmp.Or(
+			strings.TrimSpace(os.Getenv("HANZO_ZAP_TLS_SERVER_NAME")),
+			strings.TrimSpace(os.Getenv("HANZO_HA_TLS_SERVER_NAME")),
+			cloudzt.MeshInternalSNI,
+		)
+		storeTLS = quasarha.PurePQTLSConfig(cfg)
+	} else {
+		for _, ep := range endpoints {
+			if _, isZT := cloudzt.ServiceName(ep); isZT || strings.Contains(ep, cloudzt.Suffix) {
+				httpClient = cloudzt.HTTPClient(defaultHanzodRPCTimeout)
+				base := httpClient.Transport
+				if base == nil {
+					base = http.DefaultTransport
+				}
+				httpClient.Transport = &ztLoopbackHostTransport{base: base}
+				break
+			}
+		}
+	}
+
 	store, err := quasarha.NewHanzodStore(quasarha.HanzodStoreConfig{
-		Endpoints:  endpoints,
-		Service:    quasarha.DefaultService,
-		Token:      token,
-		TokenFile:  tokenFile,
-		RPCTimeout: defaultHanzodRPCTimeout,
-		HTTPClient: httpClient,
+		Endpoints:    endpoints,
+		Service:      quasarha.DefaultService,
+		Token:        token,
+		TokenFile:    tokenFile,
+		TLSConfig:    storeTLS,
+		RequirePQ:    useZAP,
+		StrictPurePQ: useZAP,
+		RPCTimeout:   defaultHanzodRPCTimeout,
+		HTTPClient:   httpClient,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("hanzod store: %w", err)
