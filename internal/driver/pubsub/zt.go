@@ -15,5 +15,12 @@ func prepareZTURL(rawURL string, tlsCfg *tls.Config) (string, nats.Option) {
 	if dialer == nil {
 		return dialURL, nil
 	}
-	return dialURL, nats.SetCustomDialer(dialer)
+	dialOpt := nats.SetCustomDialer(dialer)
+	skipOpt := nats.SkipHostLookup()
+	return dialURL, func(o *nats.Options) error {
+		if err := dialOpt(o); err != nil {
+			return err
+		}
+		return skipOpt(o)
+	}
 }

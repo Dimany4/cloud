@@ -114,7 +114,7 @@ func preparePubSubDial(rawURL, credFile string) (string, []nats.Option, error) {
 		opts = append(opts, nats.Secure(tlsCfg))
 	}
 	if ztDialer != nil {
-		opts = append(opts, nats.SetCustomDialer(ztDialer))
+		opts = append(opts, nats.SetCustomDialer(ztDialer), nats.SkipHostLookup())
 	}
 	return dialURL, opts, nil
 }

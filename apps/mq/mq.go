@@ -67,7 +67,7 @@ func Use(app cloud.Router, deps cloud.Deps) error {
 	}
 	dialURL, ztDialer := cloudzt.PreparePubSubURL(url, tlsCfg)
 	if ztDialer != nil {
-		opts = append(opts, nats.SetCustomDialer(ztDialer))
+		opts = append(opts, nats.SetCustomDialer(ztDialer), nats.SkipHostLookup())
 	}
 	nc, err := nats.Connect(dialURL, opts...)
 	if err != nil {
