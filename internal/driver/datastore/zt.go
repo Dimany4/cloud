@@ -8,6 +8,7 @@ package datastore
 import (
 	"context"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,17 +42,23 @@ func PrepareAddr(raw string) (string, func(ctx context.Context, addr string) (ne
 	}
 }
 
-// ParseDSN parses a Datastore DSN (tcp://, http://, https://, zt://, or
-// <proto>+zt://) and installs a hanzozt DialContext whenever any target host
-// addresses a *.zt logical service.
+// ParseDSN parses a Datastore DSN (tcp://, tcps://, clickhouse://, clickhouses://,
+// http://, https://, zt://, or <proto>+zt://), installs a hanzozt DialContext
+// whenever any target host addresses a *.zt logical service, and wires Pure-PQ
+// mTLS 1.3 + CN-matched authentication whenever the DSN targets a TLS endpoint.
 func ParseDSN(dsn string) (*datastore.Options, error) {
-	defPort := "9010"
-	lower := strings.ToLower(strings.TrimSpace(dsn))
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "http+zt://") || strings.HasPrefix(lower, "https+zt://") {
-		defPort = "8123"
+	return ParseDSNForRole(dsn, "")
+}
+
+// ParseDSNForRole behaves like ParseDSN while preferring client certificates
+// for role (e.g. "o11y" checks O11Y_DATASTORE_TLS_DIR / /etc/hanzo/o11y-datastore-tls
+// before falling back to HANZO_DATASTORE_TLS_DIR / /etc/hanzo/datastore-tls).
+func ParseDSNForRole(dsn, role string) (*datastore.Options, error) {
+	cleaned, defPort, forceTLS, tlsOpts, err := extractDSNTLSParams(dsn, role)
+	if err != nil {
+		return nil, err
 	}
-	norm, _, isZT := cloudzt.NormalizeURL(dsn, "tcp", defPort)
+	norm, _, isZT := cloudzt.NormalizeURL(cleaned, "tcp", defPort)
 	opt, err := datastore.ParseDSN(norm)
 	if err != nil {
 		return nil, err
@@ -78,5 +85,95 @@ func ParseDSN(dsn string) (*datastore.Options, error) {
 			return fallback(ctx, "tcp", addr)
 		}
 	}
+	if tlsOpts.Role == "" && strings.EqualFold(strings.TrimSpace(opt.Auth.Username), "o11y") {
+		tlsOpts.Role = "o11y"
+	}
+	if err := ConfigureOptions(dsn, opt, forceTLS, tlsOpts); err != nil {
+		return nil, err
+	}
 	return opt, nil
+}
+
+// extractDSNTLSParams extracts Hanzo TLS query params (tls_dir, tls_cert,
+// tls_key, tls_ca, tls_server_name) before github.com/hanzo-ds/go parses the
+// DSN so unknown params are never forwarded as ClickHouse server settings, and
+// normalizes TLS schemes (https://, tcps://, clickhouses://) so upstream
+// ParseDSN sets Protocol=HTTP/Native cleanly.
+func extractDSNTLSParams(raw, role string) (cleaned, defPort string, forceTLS bool, opts TLSOptions, err error) {
+	opts.Role = strings.TrimSpace(role)
+	trimmed := strings.TrimSpace(raw)
+	defPort = "9010"
+
+	if !strings.Contains(trimmed, "://") {
+		if IsHTTPAddr(trimmed) {
+			defPort = portHTTP
+		}
+		if IsSecureAddr(trimmed) {
+			forceTLS = true
+			if IsHTTPAddr(trimmed) {
+				defPort = portHTTPS
+			} else {
+				defPort = portNativeTLS
+			}
+		}
+		return trimmed, defPort, forceTLS, opts, nil
+	}
+
+	u, parseErr := url.Parse(trimmed)
+	if parseErr != nil {
+		return trimmed, defPort, false, opts, nil
+	}
+
+	q := u.Query()
+	strip := func(key string) string {
+		v := strings.TrimSpace(q.Get(key))
+		q.Del(key)
+		return v
+	}
+	opts.Dir = strip("tls_dir")
+	opts.CertFile = strip("tls_cert")
+	opts.KeyFile = strip("tls_key")
+	opts.CAFile = strip("tls_ca")
+	opts.ServerName = strip("tls_server_name")
+
+	if opts.HasExplicitFiles() {
+		forceTLS = true
+	}
+
+	switch strings.ToLower(u.Scheme) {
+	case "http", "http+zt":
+		defPort = portHTTP
+	case "https", "https+zt":
+		defPort = portHTTPS
+		forceTLS = true
+		// github.com/hanzo-ds/go rejects https:// unless secure=true is present.
+		if !q.Has("secure") {
+			q.Set("secure", "true")
+		}
+	case "tcps", "clickhouses":
+		u.Scheme = "tcp"
+		defPort = portNativeTLS
+		forceTLS = true
+		if !q.Has("secure") {
+			q.Set("secure", "true")
+		}
+	case "tcps+zt", "clickhouses+zt":
+		u.Scheme = "tcp+zt"
+		defPort = portNativeTLS
+		forceTLS = true
+		if !q.Has("secure") {
+			q.Set("secure", "true")
+		}
+	default:
+		if p := u.Port(); p == portNativeTLS {
+			defPort = portNativeTLS
+			forceTLS = true
+		} else if p == portHTTPS {
+			defPort = portHTTPS
+			forceTLS = true
+		}
+	}
+
+	u.RawQuery = q.Encode()
+	return u.String(), defPort, forceTLS, opts, nil
 }

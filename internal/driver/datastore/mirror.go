@@ -21,7 +21,6 @@ package datastore
 
 import (
 	"context"
-	"crypto/tls"
 	"fmt"
 	"os"
 	"strconv"
@@ -31,7 +30,6 @@ import (
 	"time"
 
 	datastore "github.com/hanzo-ds/go"
-	"hanzo.ai/cloud/internal/driver/pq"
 	"hanzo.ai/cloud/sdk/audit"
 	luxlog "lux.network/log"
 )
@@ -119,29 +117,11 @@ func New(log luxlog.Logger) (audit.Mirror, error) {
 		}
 		conn = zc.DriverConn()
 	} else {
-		var baseTLS *tls.Config
-		if v := strings.TrimSpace(auditEnv("TLS")); v != "" {
-			if b, err := strconv.ParseBool(v); err == nil && b {
-				baseTLS = &tls.Config{}
-			}
+		opts, oerr := buildAuditMirrorOptions(addr, db)
+		if oerr != nil {
+			return nil, fmt.Errorf("audit mirror: %w", oerr)
 		}
-		tlsCfg, terr := pq.EnforceTLS(baseTLS)
-		if terr != nil {
-			return nil, fmt.Errorf("audit mirror: %w", terr)
-		}
-
-		dialAddr, ztDial := PrepareAddr(addr)
-		conn, err = datastore.Open(&datastore.Options{
-			Addr: []string{dialAddr},
-			Auth: datastore.Auth{
-				Database: db,
-				Username: auditEnv("USER"),
-				Password: auditEnv("PASSWORD"),
-			},
-			TLS:         tlsCfg,
-			DialContext: ztDial,
-			DialTimeout: 5 * time.Second,
-		})
+		conn, err = datastore.Open(opts)
 		if err != nil {
 			return nil, fmt.Errorf("audit mirror: open: %w", err)
 		}
@@ -163,6 +143,60 @@ func New(log luxlog.Logger) (audit.Mirror, error) {
 		log.Info("audit OLAP mirror connected", "addr", addr, "table", qualified, "zap", IsZAPURL(addr))
 	}
 	return m, nil
+}
+
+func buildAuditMirrorOptions(addr, db string) (*datastore.Options, error) {
+	explicitTLS := false
+	if v := strings.TrimSpace(auditEnv("TLS")); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil && b {
+			explicitTLS = true
+		}
+	}
+	if strings.Contains(addr, "://") {
+		opts, err := ParseDSNForRole(addr, "cloud")
+		if err != nil {
+			return nil, err
+		}
+		if opts.Auth.Database == "" {
+			opts.Auth.Database = db
+		}
+		if opts.Auth.Username == "" {
+			opts.Auth.Username = auditEnv("USER")
+		}
+		if opts.Auth.Password == "" {
+			opts.Auth.Password = auditEnv("PASSWORD")
+		}
+		if opts.DialTimeout <= 0 {
+			opts.DialTimeout = 5 * time.Second
+		}
+		if explicitTLS && opts.TLS == nil {
+			if err := ConfigureOptions(addr, opts, true, TLSOptions{Role: "cloud"}); err != nil {
+				return nil, err
+			}
+		} else if opts.TLS != nil && len(opts.TLS.Certificates) > 0 && opts.TLS.Certificates[0].Leaf != nil {
+			ApplyAuthForMTLS(&opts.Auth, strings.TrimSpace(opts.TLS.Certificates[0].Leaf.Subject.CommonName))
+		}
+		return opts, nil
+	}
+
+	dialAddr, ztDial := PrepareAddr(addr)
+	opts := &datastore.Options{
+		Addr: []string{dialAddr},
+		Auth: datastore.Auth{
+			Database: db,
+			Username: auditEnv("USER"),
+			Password: auditEnv("PASSWORD"),
+		},
+		DialContext: ztDial,
+		DialTimeout: 5 * time.Second,
+	}
+	if IsHTTPAddr(addr) {
+		opts.Protocol = datastore.HTTP
+	}
+	if err := ConfigureOptions(addr, opts, explicitTLS, TLSOptions{Role: "cloud"}); err != nil {
+		return nil, err
+	}
+	return opts, nil
 }
 
 type mirrorConfig struct {

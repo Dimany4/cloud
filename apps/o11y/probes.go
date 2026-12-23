@@ -32,6 +32,7 @@ import (
 	"sync"
 	"time"
 
+	dsdriver "hanzo.ai/cloud/internal/driver/datastore"
 	"hanzo.ai/cloud/sdk/env"
 
 	luxlog "lux.network/log"
@@ -186,8 +187,58 @@ var fleetTargets = []prober.Target{
 //
 // A linear scan over a couple of dozen entries costs less than the map that
 // would have to be kept in step with the list beside it.
+const (
+	datastorePlaintextProbeURL = "http://datastore.hanzo.svc:8123/ping"
+	datastoreMTLSProbeURL      = "https://datastore.hanzo.svc:8443/ping"
+)
+
+func datastoreProbeURL() string {
+	if _, ok, err := dsdriver.ResolveTLSFiles(dsdriver.TLSOptions{Role: "o11y"}); err == nil && ok {
+		return datastoreMTLSProbeURL
+	}
+	return datastorePlaintextProbeURL
+}
+
+func resolvedFleetTargets() []prober.Target {
+	out := make([]prober.Target, len(fleetTargets))
+	copy(out, fleetTargets)
+	dsURL := datastoreProbeURL()
+	for i := range out {
+		if out[i].Name == "datastore" {
+			out[i].URL = dsURL
+		}
+	}
+	return out
+}
+
+func probeHTTPTransport() http.RoundTripper {
+	if _, ok, err := dsdriver.ResolveTLSFiles(dsdriver.TLSOptions{Role: "o11y"}); err == nil && ok {
+		if tlsCfg, _, berr := dsdriver.BuildTLSConfig(datastoreMTLSProbeURL, dsdriver.TLSOptions{Role: "o11y"}); berr == nil {
+			dsTr := http.DefaultTransport.(*http.Transport).Clone()
+			dsTr.TLSClientConfig = tlsCfg
+			return &datastoreProbeTransport{
+				def: http.DefaultTransport,
+				ds:  dsTr,
+			}
+		}
+	}
+	return http.DefaultTransport
+}
+
+type datastoreProbeTransport struct {
+	def http.RoundTripper
+	ds  http.RoundTripper
+}
+
+func (t *datastoreProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req != nil && req.URL != nil && req.URL.Scheme == "https" && strings.HasPrefix(req.URL.Hostname(), "datastore") {
+		return t.ds.RoundTrip(req)
+	}
+	return t.def.RoundTrip(req)
+}
+
 func address(name string) (string, bool) {
-	for _, t := range fleetTargets {
+	for _, t := range resolvedFleetTargets() {
 		if t.Name == name {
 			return t.URL, true
 		}
@@ -301,16 +352,17 @@ func (r *reporter) note(name, url, reason string) {
 // Timeout of its own: the prober bounds every probe with a context deadline, and
 // a second bound would be a second number to keep in step with the first.
 func probeClient(log journal, up metric.GaugeVec) *http.Client {
-	name := make(map[string]string, len(fleetTargets))
-	for _, t := range fleetTargets {
+	targets := resolvedFleetTargets()
+	name := make(map[string]string, len(targets))
+	for _, t := range targets {
 		name[t.URL] = t.Name
 	}
 	return &http.Client{Transport: &reporter{
-		next: http.DefaultTransport,
+		next: probeHTTPTransport(),
 		name: name,
 		log:  log,
 		up:   up,
-		last: make(map[string]string, len(fleetTargets)),
+		last: make(map[string]string, len(targets)),
 	}}
 }
 
@@ -359,7 +411,7 @@ func mountProbes(deps cloud.Deps, instruments metric.Registerer) error {
 	}
 
 	p, err := prober.New(prober.Config{
-		Targets:  fleetTargets,
+		Targets:  resolvedFleetTargets(),
 		Interval: interval,
 		Client:   probeClient(log, upgauge(instruments)),
 	})

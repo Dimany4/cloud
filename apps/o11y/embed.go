@@ -113,7 +113,7 @@ func buildEmbeddedHandler(deps cloud.Deps) (http.Handler, error) {
 		return nil, err
 	}
 
-	server, runtime, err := community.NewServer(ctx, cfg)
+	server, runtime, err := buildEmbeddedServer(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}

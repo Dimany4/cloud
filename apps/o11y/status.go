@@ -118,7 +118,7 @@ func probeHealth(ctx context.Context, url string) (bool, time.Duration) {
 	if url == "" {
 		return false, 0
 	}
-	client := &http.Client{Timeout: healthProbeTimeout}
+	client := &http.Client{Timeout: healthProbeTimeout, Transport: probeHTTPTransport()}
 	start := time.Now()
 	pctx, cancel := context.WithTimeout(ctx, healthProbeTimeout)
 	defer cancel()
