@@ -382,7 +382,7 @@ func (v *vault) maintain(s *cloud.Service[state]) {
 		case <-timer.C:
 		}
 		ctx := s.State.life
-		_ = s.State.objects.Each(func(ns namespace.Namespace, st *objects.Store, err error) {
+		_ = s.State.objects.EachOwned(func(ns namespace.Namespace, st *objects.Store, err error) {
 			if err != nil || ctx.Err() != nil || !s.State.objects.Owned(ns) {
 				return
 			}

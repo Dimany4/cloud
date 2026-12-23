@@ -29,6 +29,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +37,9 @@ import (
 
 	"hanzo.ai/account"
 	"hanzo.ai/cloud/sdk"
+	"hanzo.ai/cloud/sdk/coord"
 	"hanzo.ai/cloud/sdk/meter"
+	"hanzo.ai/namespace"
 	luxlog "lux.network/log"
 )
 
@@ -55,7 +58,25 @@ const (
 	// runTimeout bounds a single scheduled run so one stuck completion cannot pin
 	// a concurrency slot indefinitely.
 	runTimeout = 10 * time.Minute
+	// reconcileInterval bounds how long an already-scanned empty org is skipped
+	// before a discovery pass re-checks it. Local mutations (Store Create/Update/
+	// Delete + OrgStore.AskedAt) and cross-replica mutations (coord.Relay) mark
+	// the org dirty immediately; this is the safety net if a relay message is
+	// lost or a database is edited out of band.
+	reconcileInterval = 15 * time.Minute
+	// schedRelaySubject is the coord.Relay subject used to notify peer replicas
+	// whenever an org's scheduled long-running agents change.
+	schedRelaySubject = "agents.sched"
 )
+
+// orgScan records when an org was last scanned and found to have zero scheduled
+// long-running agents. tickAt tracks the scheduler's evaluation clock (for
+// reconcileInterval) while wallAt tracks real wall-clock time right before the
+// query (compared against OrgStore.AskedAt, which uses time.Now).
+type orgScan struct {
+	tickAt time.Time
+	wallAt time.Time
+}
 
 // agentState is the per-agent runtime bookkeeping the scheduler keeps between
 // ticks: how many runs are in flight, and the backoff countdown after failures.
@@ -72,9 +93,14 @@ type scheduler struct {
 	log    luxlog.Logger
 	cancel context.CancelFunc // cancels the loop + all in-flight run contexts.
 
-	mu     sync.Mutex
-	states map[string]*agentState // key: org + "\x00" + name
-	wg     sync.WaitGroup         // tracks in-flight run goroutines for clean shutdown.
+	mu         sync.Mutex
+	states     map[string]*agentState        // key: org + "\x00" + name
+	activeOrgs map[namespace.Namespace]uint64 // orgs with >=1 scheduled agent or pending re-check -> dirty generation
+	scannedAt  map[namespace.Namespace]orgScan
+	gen        uint64
+	relaySend  func(string)
+	relayStop  func()
+	wg         sync.WaitGroup // tracks in-flight run goroutines for clean shutdown.
 
 	// now is time.Now, overridable in tests for deterministic cron evaluation.
 	now func() time.Time
@@ -83,12 +109,54 @@ type scheduler struct {
 }
 
 func newScheduler(s *cloud.Service[state], log luxlog.Logger) *scheduler {
-	return &scheduler{
-		s:      s,
-		log:    log.New("component", "scheduler"),
-		states: map[string]*agentState{},
-		now:    time.Now,
+	sc := &scheduler{
+		s:          s,
+		log:        log.New("component", "scheduler"),
+		states:     map[string]*agentState{},
+		activeOrgs: map[namespace.Namespace]uint64{},
+		scannedAt:  map[namespace.Namespace]orgScan{},
+		now:        time.Now,
 	}
+	if s != nil {
+		s.State.activeSched.Store(sc)
+		if s.Coord != nil {
+			send, stop := coord.Relay(s.Coord, schedRelaySubject, sc.markOrgDirtyLocal)
+			sc.relaySend = send
+			sc.relayStop = stop
+		}
+	}
+	return sc
+}
+
+// noteOrg records that org's scheduled long-running agents may have changed on
+// this pod and broadcasts the org to peer replicas so whichever pod owns the
+// org picks up the change on the very next tick without scanning idle orgs.
+func (sc *scheduler) noteOrg(org string) {
+	if sc == nil || org == "" {
+		return
+	}
+	sc.markOrgDirtyLocal(org)
+	sc.mu.Lock()
+	send := sc.relaySend
+	sc.mu.Unlock()
+	if send != nil {
+		send(org)
+	}
+}
+
+func (sc *scheduler) markOrgDirtyLocal(org string) {
+	if sc == nil || sc.s == nil || org == "" {
+		return
+	}
+	ns, err := sc.s.State.namespaceFor(org)
+	if err != nil {
+		return
+	}
+	sc.mu.Lock()
+	sc.gen++
+	sc.activeOrgs[ns] = sc.gen
+	delete(sc.scannedAt, ns)
+	sc.mu.Unlock()
 }
 
 // start launches the scheduler loop in its own goroutine. Cancelled by stop().
@@ -108,6 +176,14 @@ func (sc *scheduler) start() {
 // runs long (up to runTimeout), stop returns at the deadline rather than hanging
 // SIGTERM. Idempotent.
 func (sc *scheduler) stop(ctx context.Context) {
+	sc.mu.Lock()
+	stopRelay := sc.relayStop
+	sc.relayStop = nil
+	sc.relaySend = nil
+	sc.mu.Unlock()
+	if stopRelay != nil {
+		stopRelay()
+	}
 	if sc.cancel == nil {
 		return
 	}
@@ -150,7 +226,7 @@ func (sc *scheduler) loop(ctx context.Context) {
 // launches the ones that are due, are not backed off, and have a free
 // concurrency slot. It is separated from loop() so tests can invoke it directly.
 func (sc *scheduler) tick(ctx context.Context, now time.Time) {
-	agents, errs := sc.s.State.allLongRunning(ctx)
+	agents, errs := sc.loadWorkSet(ctx, now)
 	for _, err := range errs {
 		// Per-org, non-fatal: the orgs that DID open still get their tick. A
 		// silent skip here would look exactly like an agent that stopped being
@@ -166,6 +242,146 @@ func (sc *scheduler) tick(ctx context.Context, now time.Time) {
 		}
 	}
 	sc.pruneDeleted(live)
+}
+
+// loadWorkSet returns every scheduled long-running agent this replica owns
+// without opening, migrating, or closing idle orgs on every minute tick.
+//
+// Active orgs (known to have >=1 scheduled agent or dirtied by a local or
+// cross-replica write) are read through OrgStore.OpenOwned so their store
+// handle stays warm in the cache with zero repeated locus.Use/Migrate churn.
+// Orgs already scanned with zero scheduled agents are skipped until they are
+// touched locally (Store write / OrgStore.AskedAt), notified from a peer
+// replica (coord.Relay), or due for periodic reconciliation (reconcileInterval).
+// Brand-new orgs and orgs previously owned by a peer replica have no scannedAt
+// entry and are discovered immediately on the first tick this replica owns them.
+func (sc *scheduler) loadWorkSet(ctx context.Context, now time.Time) ([]Agent, []error) {
+	st := &sc.s.State
+	type activeEntry struct {
+		ns  namespace.Namespace
+		gen uint64
+	}
+	sc.mu.Lock()
+	active := make([]activeEntry, 0, len(sc.activeOrgs))
+	for ns, gen := range sc.activeOrgs {
+		active = append(active, activeEntry{ns: ns, gen: gen})
+	}
+	for ns, scan := range sc.scannedAt {
+		if now.Sub(scan.tickAt) >= 2*reconcileInterval {
+			delete(sc.scannedAt, ns)
+		}
+	}
+	sc.mu.Unlock()
+
+	sort.Slice(active, func(i, j int) bool {
+		return active[i].ns.String() < active[j].ns.String()
+	})
+
+	var out []Agent
+	var errs []error
+	handled := make(map[namespace.Namespace]bool, len(active))
+
+	for _, entry := range active {
+		handled[entry.ns] = true
+		wallStart := time.Now()
+		sto, ok, err := st.openOwnedExisting(entry.ns)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if !ok {
+			sc.mu.Lock()
+			if sc.activeOrgs[entry.ns] == entry.gen {
+				delete(sc.activeOrgs, entry.ns)
+				delete(sc.scannedAt, entry.ns)
+			}
+			sc.mu.Unlock()
+			continue
+		}
+		rows, lerr := sto.ListLongRunning(ctx)
+		if lerr != nil {
+			errs = append(errs, lerr)
+			continue
+		}
+		if len(rows) > 0 {
+			out = append(out, rows...)
+			continue
+		}
+		sc.mu.Lock()
+		if sc.activeOrgs[entry.ns] == entry.gen {
+			delete(sc.activeOrgs, entry.ns)
+			sc.scannedAt[entry.ns] = orgScan{tickAt: now, wallAt: wallStart}
+		}
+		sc.mu.Unlock()
+	}
+
+	ferr := st.eachOwnedStoreWhere(func(ns namespace.Namespace) bool {
+		if handled[ns] {
+			return false
+		}
+		sc.mu.Lock()
+		if _, isActive := sc.activeOrgs[ns]; isActive {
+			sc.mu.Unlock()
+			return true
+		}
+		scan, seen := sc.scannedAt[ns]
+		sc.mu.Unlock()
+		if !seen {
+			return true
+		}
+		if now.Sub(scan.tickAt) >= reconcileInterval {
+			return true
+		}
+		if asked := st.storeAskedAt(ns); !asked.IsZero() && asked.After(scan.wallAt) {
+			return true
+		}
+		return false
+	}, func(ns namespace.Namespace, sto *Store, err error) {
+		if err != nil {
+			errs = append(errs, err)
+			return
+		}
+		if !st.stores.Owned(ns) {
+			return // another replica schedules this org, or nobody can prove who does
+		}
+		wallStart := time.Now()
+		sc.mu.Lock()
+		beforeGen := sc.activeOrgs[ns]
+		sc.mu.Unlock()
+		rows, lerr := sto.ListLongRunning(ctx)
+		if lerr != nil {
+			errs = append(errs, lerr)
+			return
+		}
+		if len(rows) > 0 {
+			sc.mu.Lock()
+			if sc.activeOrgs[ns] == 0 {
+				sc.gen++
+				sc.activeOrgs[ns] = sc.gen
+			}
+			delete(sc.scannedAt, ns)
+			sc.mu.Unlock()
+			out = append(out, rows...)
+			return
+		}
+		sc.mu.Lock()
+		if sc.activeOrgs[ns] == beforeGen {
+			delete(sc.activeOrgs, ns)
+			sc.scannedAt[ns] = orgScan{tickAt: now, wallAt: wallStart}
+		}
+		sc.mu.Unlock()
+	})
+	if ferr != nil {
+		errs = append(errs, ferr)
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Org != out[j].Org {
+			return out[i].Org < out[j].Org
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, errs
 }
 
 // due decides, under a SINGLE lock acquisition, whether agent a should run this

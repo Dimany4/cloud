@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -136,7 +137,8 @@ type state struct {
 	bill *cloud.Meter
 	// sched is the long-running-agent scheduler; nil until started, stopped on
 	// Shutdown. It shares the Service so it runs agents through the SAME runAgent path.
-	sched *scheduler
+	sched       *scheduler
+	activeSched atomic.Pointer[scheduler]
 
 	// stopSweep ends the periodic pass that reaps finished sessions and bills the
 	// runtime of the ones still open (reap.go). Separate from the scheduler's
@@ -528,7 +530,6 @@ func Use(app cloud.Router, deps cloud.Deps) error {
 	s := &cloud.Service[state]{
 		Base: b,
 		State: state{
-			stores:        cloud.NewOrgStore[*Store](b, "agents", openStore),
 			ai:            deps.AI,
 			failoverModel: aimodel.FallbackModel,
 			bill:          cloud.NewMeter(deps, meterKind),
@@ -544,6 +545,7 @@ func Use(app cloud.Router, deps cloud.Deps) error {
 			bgCancel: bgCancel,
 		},
 	}
+	s.State.stores = cloud.NewOrgStore[*Store](b, "agents", s.State.openStore)
 	// Split a pre-existing fleet-wide agents database into per-org files BEFORE a
 	// route exists to read them, and fail the mount if it cannot be done: an empty
 	// registry served over live rows is the one outcome worse than not booting.

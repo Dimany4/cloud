@@ -193,8 +193,15 @@ type Run struct {
 // (an empty read) instead of serving a neighbour's rows. The file is the
 // boundary; the column is the proof that the boundary held.
 type Store struct {
-	db *sql.DB
-	d  dialect.Dialect
+	db       *sql.DB
+	d        dialect.Dialect
+	onChange func(org string)
+}
+
+func (s *Store) notifyChange(org string) {
+	if s != nil && s.onChange != nil && org != "" {
+		s.onChange(org)
+	}
 }
 
 // openStore wraps a per-org *sql.DB that cloud.OrgDB has already opened — an
@@ -590,6 +597,9 @@ func (s *Store) Create(ctx context.Context, a Agent) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit create agent: %w", err)
 	}
+	if a.ExecutionMode == ModeLongRunning && a.Schedule != "" {
+		s.notifyChange(a.Org)
+	}
 	return nil
 }
 
@@ -704,6 +714,7 @@ func (s *Store) Update(ctx context.Context, a Agent) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit update agent: %w", err)
 	}
+	s.notifyChange(a.Org)
 	return nil
 }
 
@@ -806,6 +817,9 @@ func (s *Store) Delete(ctx context.Context, org, name string) (bool, error) {
 	n, _ := res.RowsAffected()
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("commit: %w", err)
+	}
+	if n > 0 {
+		s.notifyChange(org)
 	}
 	return n > 0, nil
 }

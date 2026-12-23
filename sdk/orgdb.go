@@ -1526,17 +1526,59 @@ func (c *OrgStore[T]) Each(fn func(ns namespace.Namespace, st T, err error)) err
 	return nil
 }
 
+// AskedAt reports when For last handed out a handle for ns, or the zero time if
+// For has not been called for ns in this process (or since it was settled).
+func (c *OrgStore[T]) AskedAt(ns namespace.Namespace) time.Time {
+	c.mu.Lock()
+	t := c.asked[ns]
+	c.mu.Unlock()
+	return t
+}
+
+// OpenOwned returns the cached store for an existing namespace that this replica
+// owns, opening it on first use without bumping AskedAt. On hanzo-sql, ownership
+// is checked via the lease table BEFORE opening so a peer replica never opens,
+// migrates, or dials connections for a schema it does not own. On file-backed
+// stores, it opens only when the store already exists (Has) and then checks Owned.
+func (c *OrgStore[T]) OpenOwned(ns namespace.Namespace) (T, bool, error) {
+	var zero T
+	if c.sql && !c.Owned(ns) {
+		return zero, false, nil
+	}
+	if !c.Has(ns) {
+		return zero, false, nil
+	}
+	st, err := c.forNS(ns)
+	if err != nil {
+		return zero, false, err
+	}
+	if !c.Owned(ns) {
+		return zero, false, nil
+	}
+	return st, true, nil
+}
+
 // EachOwned is Each limited to namespaces this replica owns. On hanzo-sql,
 // ownership is checked via the lease table BEFORE opening the store, so a
 // replica never opens, migrates, or dials a broker role connection for the
 // schemas owned by peer replicas. On file-backed stores, ownership is carried
 // by the opened durable handle so fn still checks Owned after open.
 func (c *OrgStore[T]) EachOwned(fn func(ns namespace.Namespace, st T, err error)) error {
+	return c.EachOwnedWhere(nil, fn)
+}
+
+// EachOwnedWhere is EachOwned restricted to pending namespaces for which want
+// returns true. want runs BEFORE ownership checks and store opens so callers
+// that track active namespaces skip idle orgs with zero I/O.
+func (c *OrgStore[T]) EachOwnedWhere(want func(ns namespace.Namespace) bool, fn func(ns namespace.Namespace, st T, err error)) error {
 	list, err := c.sweepList()
 	if err != nil {
 		return err
 	}
 	for _, ns := range list {
+		if want != nil && !want(ns) {
+			continue
+		}
 		if c.sql && !c.Owned(ns) {
 			continue
 		}
@@ -1549,6 +1591,19 @@ func (c *OrgStore[T]) EachOwned(fn func(ns namespace.Namespace, st T, err error)
 // ctx's error, and the next Sweep starts after the last namespace this one
 // finished, so a round too short for every pending org still reaches them all.
 func (c *OrgStore[T]) Sweep(ctx context.Context, fn func(ns namespace.Namespace, st T, err error)) error {
+	return c.sweepWith(ctx, false, fn)
+}
+
+// SweepOwned is Sweep limited to namespaces this replica owns. On hanzo-sql,
+// ownership is checked via the lease table BEFORE opening the store, so peer
+// replicas never open, migrate, or close schemas owned by other replicas. On
+// file-backed stores, ownership is carried by the opened durable handle so fn
+// still checks Owned after open.
+func (c *OrgStore[T]) SweepOwned(ctx context.Context, fn func(ns namespace.Namespace, st T, err error)) error {
+	return c.sweepWith(ctx, true, fn)
+}
+
+func (c *OrgStore[T]) sweepWith(ctx context.Context, ownedOnly bool, fn func(ns namespace.Namespace, st T, err error)) error {
 	list, err := c.sweepList()
 	if err != nil {
 		return err
@@ -1563,6 +1618,14 @@ func (c *OrgStore[T]) Sweep(ctx context.Context, fn func(ns namespace.Namespace,
 	for _, ns := range slices.Concat(list[at:], list[:at]) {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if ownedOnly && c.sql && !c.Owned(ns) {
+			if ctx.Err() == nil || ns == list[at%len(list)] {
+				c.mu.Lock()
+				c.resume = ns.String()
+				c.mu.Unlock()
+			}
+			continue
 		}
 		c.lend(ns, fn)
 		// A visit the deadline cut short is not finished: the next round repeats it,

@@ -562,7 +562,7 @@ func dispatch(s *cloud.Service[state]) {
 // the deliveries it makes take (at most deliverBudget an org); the ticker waits.
 func sweep(s *cloud.Service[state]) {
 	ctx := s.State.life
-	err := s.State.stores.Sweep(ctx, func(ns namespace.Namespace, st *Store, err error) {
+	err := s.State.stores.SweepOwned(ctx, func(ns namespace.Namespace, st *Store, err error) {
 		// The org's elected writer drains its journal; a peer holding a hydrated copy
 		// would deliver the same entries twice.
 		if err != nil || ns.ID() == "" || !s.State.stores.Owned(ns) {

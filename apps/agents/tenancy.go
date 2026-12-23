@@ -2,8 +2,10 @@ package agents
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"hanzo.ai/cloud/sdk"
 	"hanzo.ai/cloud/sdk/principal"
@@ -164,4 +166,43 @@ func (st *state) eachOwnedStore(fn func(ns namespace.Namespace, sto *Store, err 
 		return fmt.Errorf("%w: agents", cloud.ErrNoPeer)
 	}
 	return st.stores.EachOwned(fn)
+}
+
+func (st *state) eachOwnedStoreWhere(want func(namespace.Namespace) bool, fn func(ns namespace.Namespace, sto *Store, err error)) error {
+	if st == nil || st.stores == nil {
+		return fmt.Errorf("%w: agents", cloud.ErrNoPeer)
+	}
+	return st.stores.EachOwnedWhere(want, fn)
+}
+
+func (st *state) openOwnedExisting(ns namespace.Namespace) (*Store, bool, error) {
+	if st == nil || st.stores == nil {
+		return nil, false, fmt.Errorf("%w: agents", cloud.ErrNoPeer)
+	}
+	return st.stores.OpenOwned(ns)
+}
+
+func (st *state) storeAskedAt(ns namespace.Namespace) time.Time {
+	if st == nil || st.stores == nil {
+		return time.Time{}
+	}
+	return st.stores.AskedAt(ns)
+}
+
+func (st *state) openStore(db *sql.DB) (*Store, error) {
+	sto, err := openStore(db)
+	if err != nil {
+		return nil, err
+	}
+	sto.onChange = st.noteScheduledOrg
+	return sto, nil
+}
+
+func (st *state) noteScheduledOrg(org string) {
+	if st == nil {
+		return
+	}
+	if sc := st.activeSched.Load(); sc != nil {
+		sc.noteOrg(org)
+	}
 }
