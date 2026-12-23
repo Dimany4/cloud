@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -557,5 +558,173 @@ func TestRedRedeliveryKeepsSupersededBy(t *testing.T) {
 	}
 	if by := got[0]["supersededBy"]; by != float64(50006) {
 		t.Errorf("redelivered supersededBy = %v, want 50006", by)
+	}
+}
+
+func TestObserveCompletedRunsBatchesColdLookupAndSkipsDelivered(t *testing.T) {
+	dir := t.TempDir()
+	base := cloud.Base{DataDir: dir, Log: luxlog.New("test")}
+
+	const totalRuns = 120
+	execs := make([]upstream.Execution, totalRuns)
+	for i := range totalRuns {
+		execs[i] = upstream.Execution{
+			ID:         int64(60000 + i),
+			Org:        "hanzoai",
+			Repo:       "cloud",
+			Workflow:   "cicd.yml",
+			Status:     "completed",
+			Conclusion: "success",
+			Branch:     "main",
+			SHA:        fmt.Sprintf("%040x", i+1),
+		}
+	}
+	snapBytes, err := json.Marshal(upstream.Executions{
+		Executions: execs,
+		FetchedAt:  time.Now().UTC(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(snapBytes)
+	})
+
+	var emissions atomic.Int32
+	st := state{
+		h:      snapHandler,
+		stores: cloud.NewOrgStore[*eventStore](base, "ci", openEventStore),
+		now:    time.Now,
+		emitEvent: func(_ context.Context, _ *client.ProductEvent) (*client.ProductEventDelivered, error) {
+			emissions.Add(1)
+			return &client.ProductEventDelivered{Matched: 1}, nil
+		},
+	}
+
+	// Pass 1: all 120 completed runs are recorded, delivered, and cached.
+	if n := st.observeCompletedRuns(t.Context()); n != totalRuns || emissions.Load() != totalRuns {
+		t.Fatalf("first pass: n=%d emissions=%d, want %d/%d", n, emissions.Load(), totalRuns, totalRuns)
+	}
+
+	// Pass 2 (warm cache): must hit ZERO SQL queries. Nil out es.db temporarily
+	// so any unexpected DB access panics immediately.
+	es, err := st.storeFor("hanzo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	origDB := es.db
+	es.db = nil
+	if n := st.observeCompletedRuns(t.Context()); n != 0 || emissions.Load() != totalRuns {
+		es.db = origDB
+		t.Fatalf("warm pass: n=%d emissions=%d, want 0/%d", n, emissions.Load(), totalRuns)
+	}
+	es.db = origDB
+	_ = es.Close()
+
+	// Cold restart against the same DataDir: batched lookup must classify all
+	// 120 runs as already delivered without calling publishRunCompleted/emitEvent,
+	// and populate the delivered cache so the subsequent pass touches zero SQL.
+	stCold := state{
+		h:      snapHandler,
+		stores: cloud.NewOrgStore[*eventStore](base, "ci", openEventStore),
+		now:    time.Now,
+		emitEvent: func(_ context.Context, _ *client.ProductEvent) (*client.ProductEventDelivered, error) {
+			emissions.Add(1)
+			return &client.ProductEventDelivered{Matched: 1}, nil
+		},
+	}
+	if n := stCold.observeCompletedRuns(t.Context()); n != 0 || emissions.Load() != totalRuns {
+		t.Fatalf("cold pass: n=%d emissions=%d, want 0/%d", n, emissions.Load(), totalRuns)
+	}
+	esCold, err := stCold.storeFor("hanzo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coldDB := esCold.db
+	esCold.db = nil
+	if n := stCold.observeCompletedRuns(t.Context()); n != 0 {
+		esCold.db = coldDB
+		t.Fatalf("post-cold warm pass: n=%d, want 0", n)
+	}
+	esCold.db = coldDB
+	_ = esCold.Close()
+}
+
+func TestObserveCompletedRunsConcurrentRace(t *testing.T) {
+	base := cloud.Base{DataDir: t.TempDir(), Log: luxlog.New("test")}
+	snapBytes, _ := json.Marshal(upstream.Executions{
+		Executions: []upstream.Execution{
+			{ID: 70001, Org: "hanzoai", Repo: "cloud", Workflow: "cicd.yml", Status: "completed", Conclusion: "success", Branch: "main", SHA: "1111111111111111111111111111111111111111"},
+			{ID: 70002, Org: "hanzoai", Repo: "cloud", Workflow: "cicd.yml", Status: "completed", Conclusion: "failure", Branch: "main", SHA: "2222222222222222222222222222222222222222"},
+		},
+		FetchedAt: time.Now().UTC(),
+	})
+	st := state{
+		h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(snapBytes)
+		}),
+		stores: cloud.NewOrgStore[*eventStore](base, "ci", openEventStore),
+		now:    time.Now,
+		emitEvent: func(context.Context, *client.ProductEvent) (*client.ProductEventDelivered, error) {
+			return &client.ProductEventDelivered{Matched: 1}, nil
+		},
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				st.observeCompletedRuns(t.Context())
+				st.recoverPending(t.Context(), "hanzo")
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func BenchmarkObserveCompletedRunsSteadyState(b *testing.B) {
+	base := cloud.Base{DataDir: b.TempDir(), Log: luxlog.New("bench")}
+	const totalRuns = 120
+	execs := make([]upstream.Execution, totalRuns)
+	for i := range totalRuns {
+		execs[i] = upstream.Execution{
+			ID:         int64(80000 + i),
+			Org:        "hanzoai",
+			Repo:       "cloud",
+			Workflow:   "cicd.yml",
+			Status:     "completed",
+			Conclusion: "success",
+			Branch:     "main",
+			SHA:        fmt.Sprintf("%040x", i+1),
+		}
+	}
+	snapBytes, _ := json.Marshal(upstream.Executions{
+		Executions: execs,
+		FetchedAt:  time.Now().UTC(),
+	})
+	st := state{
+		h: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(snapBytes)
+		}),
+		stores: cloud.NewOrgStore[*eventStore](base, "ci", openEventStore),
+		now:    time.Now,
+		emitEvent: func(context.Context, *client.ProductEvent) (*client.ProductEventDelivered, error) {
+			return &client.ProductEventDelivered{Matched: 1}, nil
+		},
+	}
+	ctx := context.Background()
+	if n := st.observeCompletedRuns(ctx); n != totalRuns {
+		b.Fatalf("warmup emitted %d, want %d", n, totalRuns)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if n := st.observeCompletedRuns(ctx); n != 0 {
+			b.Fatalf("steady state emitted %d, want 0", n)
+		}
 	}
 }

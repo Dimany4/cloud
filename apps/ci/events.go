@@ -186,10 +186,68 @@ type RunEventsResponse struct {
 
 // ── durable SQL store ─────────────────────────────────────────────────────────
 
+type observedKey struct {
+	runID int64
+	sha   string
+}
+
+type runAttemptState struct {
+	attempt       int
+	conclusion    string
+	deliveryState string
+}
+
+const maxDeliveredCache = 8192
+
 type eventStore struct {
 	db *sql.DB
 	d  dialect.Dialect
 	mu sync.Mutex
+
+	deliveredMu sync.RWMutex
+	delivered   map[observedKey]string
+}
+
+func normalizeObservedKey(runID int64, sha string) observedKey {
+	return observedKey{
+		runID: runID,
+		sha:   strings.ToLower(strings.TrimSpace(sha)),
+	}
+}
+
+func (s *eventStore) isDelivered(runID int64, sha, conclusion string) bool {
+	want := strings.ToLower(strings.TrimSpace(conclusion))
+	if want == "" {
+		return false
+	}
+	k := normalizeObservedKey(runID, sha)
+	s.deliveredMu.RLock()
+	got, ok := s.delivered[k]
+	s.deliveredMu.RUnlock()
+	return ok && got == want
+}
+
+func (s *eventStore) rememberDelivered(runID int64, sha, conclusion string) {
+	c := strings.ToLower(strings.TrimSpace(conclusion))
+	if c == "" {
+		return
+	}
+	k := normalizeObservedKey(runID, sha)
+	s.deliveredMu.Lock()
+	if s.delivered == nil {
+		s.delivered = make(map[observedKey]string)
+	} else if len(s.delivered) >= maxDeliveredCache {
+		clear(s.delivered)
+	}
+	s.delivered[k] = c
+	s.deliveredMu.Unlock()
+}
+
+func (s *eventStore) forgetDelivered(runID int64, sha string) {
+	k := normalizeObservedKey(runID, sha)
+	s.deliveredMu.Lock()
+	delete(s.delivered, k)
+	s.deliveredMu.Unlock()
 }
 
 func openEventStore(db *sql.DB) (*eventStore, error) {
@@ -326,6 +384,9 @@ func (s *eventStore) record(ctx context.Context, rec RunEventRecord, payloadJSON
 		if !strings.EqualFold(cur.Repo, rec.Repo) || !strings.EqualFold(cur.Conclusion, rec.Conclusion) {
 			return &cur, payload, true, errIdempotencyConflict
 		}
+		if cur.DeliveryState == "delivered" {
+			s.rememberDelivered(cur.RunID, cur.SHA, cur.Conclusion)
+		}
 		return &cur, payload, true, nil
 	}
 	if !errors.Is(scanErr, sql.ErrNoRows) {
@@ -345,9 +406,77 @@ func (s *eventStore) record(ctx context.Context, rec RunEventRecord, payloadJSON
 	if err != nil {
 		return nil, "", false, err
 	}
+	s.forgetDelivered(rec.RunID, rec.SHA)
 	rec.Event = EventNameRunCompleted
 	rec.DeliveryState = "pending"
 	return &rec, payloadJSON, false, nil
+}
+
+// latestAttempts loads the newest recorded attempt for each runID in runIDs
+// keyed by (run_id, lower(sha)) in batched queries, avoiding N+1 roundtrips
+// when the completion poller scans a snapshot on a cold cache.
+func (s *eventStore) latestAttempts(ctx context.Context, runIDs []int64) (map[observedKey]runAttemptState, error) {
+	out := make(map[observedKey]runAttemptState, len(runIDs))
+	if len(runIDs) == 0 {
+		return out, nil
+	}
+	unique := make([]int64, 0, len(runIDs))
+	seen := make(map[int64]struct{}, len(runIDs))
+	for _, id := range runIDs {
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	const chunkSize = 200
+	for start := 0; start < len(unique); start += chunkSize {
+		end := min(start+chunkSize, len(unique))
+		chunk := unique[start:end]
+		var b strings.Builder
+		b.WriteString(`SELECT run_id, lower(sha), attempt, conclusion, delivery_state FROM ci_run_events WHERE run_id IN (`)
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteByte('$')
+			b.WriteString(strconv.Itoa(i + 1))
+			args[i] = id
+		}
+		b.WriteString(`) ORDER BY run_id ASC, attempt DESC`)
+		rows, err := s.db.QueryContext(ctx, b.String(), args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var (
+				runID         int64
+				sha           string
+				attempt       int
+				conclusion    string
+				deliveryState string
+			)
+			if err := rows.Scan(&runID, &sha, &attempt, &conclusion, &deliveryState); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			k := observedKey{runID: runID, sha: sha}
+			if cur, exists := out[k]; !exists || attempt > cur.attempt {
+				out[k] = runAttemptState{
+					attempt:       attempt,
+					conclusion:    conclusion,
+					deliveryState: deliveryState,
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
 }
 
 // latestAttempt is the newest attempt of run recorded on sha, and its
@@ -729,10 +858,12 @@ func (s *state) publishRunCompleted(ctx context.Context, iamOrg, provenance stri
 	matched, derr := s.deliverToAuto(ctx, iamOrg, key, []byte(payload))
 	if derr != nil {
 		_ = st.markAttemptFailed(ctx, key, derr.Error())
+		st.forgetDelivered(in.RunID, in.SHA)
 		receipt.DeliveryState = "pending"
 		receipt.LastError = derr.Error()
 	} else {
 		_ = st.markDelivered(ctx, key, matched, nowFn().UTC())
+		st.rememberDelivered(in.RunID, in.SHA, in.Conclusion)
 		receipt.DeliveryState = "delivered"
 		receipt.MatchedFlows = matched
 		receipt.LastError = ""
@@ -799,6 +930,7 @@ func (s *state) recoverPending(ctx context.Context, iamOrg string) int {
 				continue
 			}
 			if err := st.markDelivered(ctx, item.rec.IdempotencyKey, matched, nowFn().UTC()); err == nil {
+				st.rememberDelivered(item.rec.RunID, item.rec.SHA, item.rec.Conclusion)
 				recovered++
 			}
 		}
@@ -807,8 +939,18 @@ func (s *state) recoverPending(ctx context.Context, iamOrg string) int {
 	return recovered
 }
 
+type observedCandidate struct {
+	ex  upstream.Execution
+	key observedKey
+}
+
 // observeCompletedRuns scans the mounted CI snapshot for completed runs and
 // feeds each terminal run into the idempotent durable event publisher.
+//
+// Runs already recorded and delivered with the same conclusion are skipped in
+// memory in O(1) without querying SQL or marshaling duplicate payloads. On a
+// cold cache (or when new runs / re-runs appear), all uncached runs for an org
+// are checked in a single batched latestAttempts query instead of 2*N queries.
 func (s *state) observeCompletedRuns(ctx context.Context) int {
 	if s.h == nil || s.stores == nil {
 		return 0
@@ -817,7 +959,11 @@ func (s *state) observeCompletedRuns(ctx context.Context) int {
 	if err != nil || snap == nil {
 		return 0
 	}
-	emitted := 0
+	var (
+		orgOrder  []string
+		orgStores = make(map[string]*eventStore, 4)
+		orgRuns   = make(map[string][]observedCandidate, 4)
+	)
 	for _, ex := range snap.Executions {
 		if !strings.EqualFold(ex.Status, "completed") || strings.TrimSpace(ex.Conclusion) == "" {
 			continue
@@ -826,59 +972,90 @@ func (s *state) observeCompletedRuns(ctx context.Context) int {
 			continue
 		}
 		iamOrg := forgeOwnerToIAMOrg(ex.Org)
-		in, ok := s.observed(ctx, iamOrg, ex)
+		st, ok := orgStores[iamOrg]
 		if !ok {
-			continue // held: read again next tick
+			st, err = s.storeFor(iamOrg)
+			if err != nil {
+				orgStores[iamOrg] = nil
+				continue
+			}
+			orgStores[iamOrg] = st
 		}
-		receipt, err := s.publishRunCompleted(ctx, iamOrg, "poller:forge", in)
-		if err == nil && receipt != nil && !receipt.Duplicate {
-			emitted++
+		if st == nil || st.isDelivered(ex.ID, ex.SHA, ex.Conclusion) {
+			continue
+		}
+		if _, listed := orgRuns[iamOrg]; !listed {
+			orgOrder = append(orgOrder, iamOrg)
+		}
+		orgRuns[iamOrg] = append(orgRuns[iamOrg], observedCandidate{
+			ex:  ex,
+			key: normalizeObservedKey(ex.ID, ex.SHA),
+		})
+	}
+	if len(orgOrder) == 0 {
+		return 0
+	}
+
+	var fc *forge.Client
+	emitted := 0
+	for _, iamOrg := range orgOrder {
+		st := orgStores[iamOrg]
+		candidates := orgRuns[iamOrg]
+		runIDs := make([]int64, len(candidates))
+		for i, c := range candidates {
+			runIDs[i] = c.ex.ID
+		}
+		latest, err := st.latestAttempts(ctx, runIDs)
+		if err != nil {
+			continue
+		}
+		for _, c := range candidates {
+			ex := c.ex
+			in := RunCompletedEventIn{
+				RunID: ex.ID, Attempt: 1, Org: ex.Org, Repo: ex.Org + "/" + ex.Repo, Ref: ex.Branch, SHA: ex.SHA,
+				Workflow: ex.Workflow, Status: "completed", Conclusion: ex.Conclusion,
+				Actor: ex.Actor, URL: ex.URL, DurationMs: durationMs(ex.StartedAt, ex.EndedAt),
+			}
+			prev, found := latest[c.key]
+			switch {
+			case found && strings.EqualFold(prev.conclusion, ex.Conclusion):
+				if prev.deliveryState == "delivered" {
+					st.rememberDelivered(ex.ID, ex.SHA, prev.conclusion)
+					continue
+				}
+				in.Attempt = prev.attempt
+			case !found && !strings.EqualFold(strings.TrimSpace(ex.Conclusion), "cancelled"):
+				// New non-cancelled run: no Factory detail read needed.
+			default:
+				rctx, cancel := context.WithTimeout(ctx, forgeRead)
+				if fc == nil {
+					fc, err = s.forgeClientState(rctx)
+					if err != nil {
+						cancel()
+						continue
+					}
+				}
+				r, rerr := fc.Machine().Run(rctx, ex.Org, ex.Repo, ex.ID)
+				cancel()
+				if rerr != nil || r.Status != "completed" || r.Conclusion == "" {
+					continue // held: read again next tick
+				}
+				in.Attempt, in.Conclusion, in.SupersededBy = max(r.Attempt, 1), r.Conclusion, r.SupersededBy
+			}
+			receipt, err := s.publishRunCompleted(ctx, iamOrg, "poller:forge", in)
+			if err == nil && receipt != nil {
+				if !receipt.Duplicate {
+					emitted++
+				}
+				latest[c.key] = runAttemptState{
+					attempt:       receipt.Attempt,
+					conclusion:    receipt.Conclusion,
+					deliveryState: receipt.DeliveryState,
+				}
+			}
 		}
 	}
 	return emitted
-}
-
-// observed is the event the poller records for the completed run ex, and false
-// when the run is held for the next tick. The snapshot names neither the attempt
-// nor what superseded a run, so the Forge is read where the store cannot answer:
-// a cancelled run not yet recorded, since a superseded run reads cancelled like
-// any other cancel; and a run recorded with another conclusion, a re-run, which
-// is recorded under its own attempt so that its newest attempt is the one that
-// qualifies the commit. The Forge's answer is what is recorded, and one not yet
-// completed is held. A run recorded as it stands is published again under its
-// recorded attempt: a duplicate, which retries a pending delivery.
-func (s *state) observed(ctx context.Context, iamOrg string, ex upstream.Execution) (RunCompletedEventIn, bool) {
-	in := RunCompletedEventIn{
-		RunID: ex.ID, Attempt: 1, Org: ex.Org, Repo: ex.Org + "/" + ex.Repo, Ref: ex.Branch, SHA: ex.SHA,
-		Workflow: ex.Workflow, Status: "completed", Conclusion: ex.Conclusion,
-		Actor: ex.Actor, URL: ex.URL, DurationMs: durationMs(ex.StartedAt, ex.EndedAt),
-	}
-	st, err := s.storeFor(iamOrg)
-	if err != nil {
-		return in, false
-	}
-	attempt, conclusion, found, err := st.latestAttempt(ctx, ex.ID, ex.SHA)
-	switch {
-	case err != nil:
-		return in, false
-	case found && strings.EqualFold(conclusion, ex.Conclusion):
-		in.Attempt = attempt
-		return in, true
-	case !found && !strings.EqualFold(strings.TrimSpace(ex.Conclusion), "cancelled"):
-		return in, true
-	}
-	rctx, cancel := context.WithTimeout(ctx, forgeRead)
-	defer cancel()
-	fc, err := s.forgeClientState(rctx)
-	if err != nil {
-		return in, false
-	}
-	r, err := fc.Machine().Run(rctx, ex.Org, ex.Repo, ex.ID)
-	if err != nil || r.Status != "completed" || r.Conclusion == "" {
-		return in, false
-	}
-	in.Attempt, in.Conclusion, in.SupersededBy = max(r.Attempt, 1), r.Conclusion, r.SupersededBy
-	return in, true
 }
 
 func (s *state) runEventLoop(ctx context.Context) {

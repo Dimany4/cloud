@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	cloudzt "hanzo.ai/cloud/sdk/zt"
 	luxlog "lux.network/log"
 	"zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
@@ -518,5 +519,133 @@ func TestEgressRoundTripper_WrappedDefaultTransportNoPanic(t *testing.T) {
 	if resp2, err := rt.RoundTrip(reqClassical); err == nil {
 		_ = resp2.Body.Close()
 		t.Fatal("expected classical/hybrid TLS egress server to be rejected fail-closed")
+	}
+}
+
+func TestEgressDefaultPQTLSPathFallback(t *testing.T) {
+	caKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "egress-default-pq-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, caKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+
+	leafKey, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, leafKey.Public(), caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKeyBytes, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: leafKeyBytes})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{"ca.crt": caPEM, "tls.crt": certPEM, "tls.key": keyPEM} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(dir))
+	for _, k := range []string{
+		"EGRESS_TLS_CA", "EGRESS_TLS_CERT", "EGRESS_TLS_KEY", "EGRESS_TLS_SERVER_NAME",
+		"HANZO_ZAP_TLS_CA", "HANZO_ZAP_TLS_CERT", "HANZO_ZAP_TLS_KEY", "HANZO_ZAP_TLS_SERVER_NAME",
+		"HANZO_PQ_TLS_DIR",
+	} {
+		t.Setenv(k, "")
+	}
+
+	// 1. HTTPS egress falls back cleanly to fabric.DefaultPQTLSPath with zero TLS env vars.
+	tlsCfg, err := egressHTTPTLSConfig()
+	if err != nil {
+		t.Fatalf("egressHTTPTLSConfig default fallback: %v", err)
+	}
+	if tlsCfg == nil || len(tlsCfg.Certificates) != 1 || tlsCfg.RootCAs == nil {
+		t.Fatalf("expected Pure-PQ mTLS config from default path, got %+v", tlsCfg)
+	}
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(caPEM)
+	srvTLS := transport.PurePQTLSConfig(&tls.Config{
+		Certificates: []tls.Certificate{pair},
+		ClientCAs:    pool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pqLn := tls.NewListener(rawLn, srvTLS)
+	zapSrv := &zaphttp.Server{
+		Handler: func(ctx *fasthttp.RequestCtx) {
+			ctx.SetStatusCode(http.StatusOK)
+			_, _ = ctx.WriteString(`{"success":true,"result":{"id":"default-pq"}}`)
+		},
+	}
+	go func() { _ = zapSrv.Serve(pqLn) }()
+	defer func() {
+		_ = zapSrv.Close()
+		_ = pqLn.Close()
+	}()
+
+	// 2. ZAP egress also auto-loads from fabric.DefaultPQTLSPath with zero TLS env vars.
+	rt := newEgressRoundTripper(nil)
+	req, err := http.NewRequest(http.MethodPost, "zap+pq://"+rawLn.Addr().String()+"/v1/route/cloudflare/client/v4/zones/z/purge_cache", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("ZAP RoundTrip with default PQ TLS path failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+
+	// 3. Absent default dir returns (nil, nil) for HTTP and fails closed for ZAP.
+	missing := filepath.Join(t.TempDir(), "absent")
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(missing))
+	cfg, err := egressHTTPTLSConfig()
+	if err != nil || cfg != nil {
+		t.Fatalf("absent default dir: got (%v, %v), want (nil, nil)", cfg, err)
+	}
+	z := &purePQZAPTransport{pools: make(map[string]*zaphttp.Transport)}
+	if _, err := z.dialPurePQZAP(context.Background(), "tcp", rawLn.Addr().String(), ""); err == nil {
+		t.Fatal("expected ZAP dial to fail closed when default PQ TLS dir is absent")
 	}
 }

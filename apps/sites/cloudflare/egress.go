@@ -14,7 +14,6 @@ import (
 	"hanzo.ai/cloud/sdk/egress"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -212,14 +211,13 @@ func firstEnv(names ...string) string {
 	return ""
 }
 
-func pqTLSFile(fileName string, envNames ...string) string {
-	if v := firstEnv(envNames...); v != "" {
-		return v
-	}
-	if dir := strings.TrimSpace(getenv("HANZO_PQ_TLS_DIR")); dir != "" {
-		return filepath.Join(dir, fileName)
-	}
-	return ""
+func resolveEgressPQTLSFiles() (cloudzt.PQTLSFiles, error) {
+	return cloudzt.ResolvePQTLSFiles(cloudzt.PQTLSFiles{
+		CAFile:     firstEnv("EGRESS_TLS_CA", "HANZO_ZAP_TLS_CA"),
+		CertFile:   firstEnv("EGRESS_TLS_CERT", "HANZO_ZAP_TLS_CERT"),
+		KeyFile:    firstEnv("EGRESS_TLS_KEY", "HANZO_ZAP_TLS_KEY"),
+		ServerName: firstEnv("EGRESS_TLS_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME"),
+	})
 }
 
 type egressRoundTripper struct {
@@ -265,9 +263,11 @@ func (e *egressRoundTripper) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 func egressHTTPTLSConfig() (*tls.Config, error) {
-	caFile := firstEnv("EGRESS_TLS_CA", "HANZO_ZAP_TLS_CA")
-	certFile := firstEnv("EGRESS_TLS_CERT", "HANZO_ZAP_TLS_CERT")
-	keyFile := firstEnv("EGRESS_TLS_KEY", "HANZO_ZAP_TLS_KEY")
+	files, err := resolveEgressPQTLSFiles()
+	if err != nil {
+		return nil, fmt.Errorf("cloudflare egress: %w", err)
+	}
+	caFile, certFile, keyFile := files.CAFile, files.CertFile, files.KeyFile
 	if caFile == "" && certFile == "" && keyFile == "" {
 		return nil, nil
 	}
@@ -409,9 +409,11 @@ func (z *purePQZAPTransport) RoundTrip(req *http.Request) (*http.Response, error
 }
 
 func (z *purePQZAPTransport) dialPurePQZAP(ctx context.Context, network, addr, ztSvc string) (net.Conn, error) {
-	certFile := pqTLSFile("tls.crt", "EGRESS_TLS_CERT", "HANZO_ZAP_TLS_CERT")
-	keyFile := pqTLSFile("tls.key", "EGRESS_TLS_KEY", "HANZO_ZAP_TLS_KEY")
-	caFile := pqTLSFile("ca.crt", "EGRESS_TLS_CA", "HANZO_ZAP_TLS_CA")
+	files, err := resolveEgressPQTLSFiles()
+	if err != nil {
+		return nil, fmt.Errorf("cloudflare zap transport: %w", err)
+	}
+	certFile, keyFile, caFile := files.CertFile, files.KeyFile, files.CAFile
 	if certFile == "" || keyFile == "" || caFile == "" {
 		return nil, fmt.Errorf("cloudflare zap transport: Pure-PQ mTLS requires EGRESS_TLS/HANZO_ZAP_TLS cert, key, and CA")
 	}
@@ -427,7 +429,7 @@ func (z *purePQZAPTransport) dialPurePQZAP(ctx context.Context, network, addr, z
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, fmt.Errorf("cloudflare zap transport: parse CA %q: no certificates found", caFile)
 	}
-	serverName := firstEnv("EGRESS_TLS_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME")
+	serverName := files.ServerName
 	if serverName == "" {
 		if ztSvc != "" {
 			serverName = cloudzt.MeshServerName(ztSvc, cert)
