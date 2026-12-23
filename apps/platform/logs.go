@@ -62,6 +62,9 @@ func (k *k8sClient) buildLogs(ctx context.Context, jobName string) (string, bool
 	if jobName == "" {
 		return "", false
 	}
+	if k != nil && k.sandbox != nil && isSandboxBuild(jobName) {
+		return k.sandbox.Logs(jobName)
+	}
 	return k.podLogsBySelector(ctx, k.buildNS, "job-name="+jobName, true)
 }
 
@@ -229,6 +232,9 @@ const reasonMax = 1024
 // missing Secret or an image that will not pull; else the Job's Failed
 // condition. "" when the cluster has nothing to say, which is never a guess.
 func (k *k8sClient) jobReason(ctx context.Context, jobName string) string {
+	if k != nil && k.sandbox != nil && isSandboxBuild(jobName) {
+		return k.sandbox.Reason(jobName)
+	}
 	if k == nil || k.clientset == nil || jobName == "" {
 		return ""
 	}
@@ -438,6 +444,9 @@ var (
 // (BuildKit's `exporting manifest` / `pushing manifest for ...@sha256:...` or
 // `crane push` `@sha256:...`). Returns "" if unavailable.
 func (k *k8sClient) jobDigest(ctx context.Context, jobName string) string {
+	if k != nil && k.sandbox != nil && isSandboxBuild(jobName) {
+		return k.sandbox.Digest(jobName)
+	}
 	p, ok := k.buildPod(ctx, jobName)
 	if ok {
 		if d := podDigest(p); d != "" {

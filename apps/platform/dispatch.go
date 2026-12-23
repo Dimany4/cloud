@@ -301,6 +301,11 @@ func (k *k8sClient) queuePosition(ctx context.Context, buildID string) (int, err
 
 // buildStarted is when a build's first Job started, and whether it is still waiting.
 func (k *k8sClient) buildStarted(ctx context.Context, buildID string) (waiting bool, started time.Time, err error) {
+	if k != nil && k.sandbox != nil {
+		if w, s, ok := k.sandbox.Started(buildID); ok {
+			return w, s, nil
+		}
+	}
 	list, err := k.dyn.Resource(jobsGVR).Namespace(k.buildNS).List(ctx, metav1.ListOptions{LabelSelector: "hanzo.ai/build-id=" + jobIDSuffix(buildID)})
 	if err != nil {
 		return false, time.Time{}, err

@@ -203,12 +203,15 @@ type k8sClient struct {
 	// self is the pod this process runs as, whose image mints a build's token
 	// (factory_identity.go ownImage).
 	self self
+	// sandbox dispatches customer builds (l == customer) to host hanzod
+	// /v1/sandbox L1 KVM microVMs, eliminating BuildKit Jobs in hanzo-build.
+	sandbox *sandboxBuilder
 }
 
 // newK8sClient builds the dynamic client from the in-cluster service account,
 // falling back to KUBECONFIG for local/dev — identical to newFleetDynamic.
 func newK8sClient(imagePrefix, buildNS string) *k8sClient {
-	c := &k8sClient{imagePrefix: imagePrefix, buildNS: buildNS, limits: newResourceLimits(), kmsSync: newKMSSyncConfig(), self: selfPod()}
+	c := &k8sClient{imagePrefix: imagePrefix, buildNS: buildNS, limits: newResourceLimits(), kmsSync: newKMSSyncConfig(), self: selfPod(), sandbox: newSandboxBuilder()}
 	cfg, err := rest.InClusterConfig()
 	if err != nil {
 		cc := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
@@ -919,6 +922,15 @@ func (k *k8sClient) launchBuildJobForTier(ctx context.Context, l lane, tier buil
 	// its own fixed argv element, so a client can never override --output/--opt to
 	// push to another tenant's repo.
 	command := buildFrontendCmdRev(l, buildCtx, dockerfile, image, image, cleanRef, nil)
+	if l != estate && k.sandbox != nil {
+		return k.sandbox.Launch(ctx, sandboxBuildRequest{
+			BuildID: buildID,
+			Org:     org,
+			Tier:    tier,
+			Image:   image,
+			Argv:    anySliceToStrings(command),
+		})
+	}
 	pushSecret, err := buildPushSecret(image)
 	if err != nil {
 		return "", err
@@ -2219,6 +2231,20 @@ func (k *k8sClient) launchTieredBuild(ctx context.Context, l lane, tier buildTie
 	buildCtx := strings.TrimSuffix(cleanURL, ".git") + ".git#" + cleanRef
 	secrets := solveSecrets(l, buildCtx, ghStanding)
 
+	if l != estate && k.sandbox != nil {
+		command, err := buildFrontendCmdArgs(l, buildCtx, cleanDockerfile, target, dir, image, image, cleanRef, args, platforms, tags...)
+		if err != nil {
+			return "", fmt.Errorf("invalid build input: %w", err)
+		}
+		return k.sandbox.Launch(ctx, sandboxBuildRequest{
+			BuildID: buildID,
+			Org:     org,
+			Tier:    tier,
+			Image:   image,
+			Argv:    anySliceToStrings(command),
+		})
+	}
+
 	// ONE PLATFORM, ONE JOB — the shape every build has had, now saying out loud
 	// which architecture it is for.
 	if len(platforms) < 2 {
@@ -2723,6 +2749,9 @@ func (k *k8sClient) releasePods(ctx context.Context, jobs ...string) error {
 // (e.g. the Job's TTL elapsed) propagates as an error so the caller can decide
 // whether the deployment is merely old or truly orphaned.
 func (k *k8sClient) jobResult(ctx context.Context, jobName string) (done, succeeded bool, err error) {
+	if k != nil && k.sandbox != nil && isSandboxBuild(jobName) {
+		return k.sandbox.Result(ctx, jobName)
+	}
 	if rErr := k.ready(); rErr != nil {
 		return false, false, rErr
 	}
