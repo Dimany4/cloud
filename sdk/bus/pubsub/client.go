@@ -73,7 +73,7 @@ func Connect(_ context.Context, cfg *Config) (*Client, error) {
 	}
 	dialURL, ztDialer := cloudzt.PreparePubSubURL(c.URL, tlsCfg)
 	if ztDialer != nil {
-		opts = append(opts, nats.SetCustomDialer(ztDialer))
+		opts = append(opts, nats.SetCustomDialer(ztDialer), nats.SkipHostLookup())
 	}
 
 	conn, err := nats.Connect(dialURL, opts...)
