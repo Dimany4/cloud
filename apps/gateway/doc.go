@@ -41,4 +41,25 @@
 // shutdown), so there is one
 // store, one source of truth. Per-PROJECT rate scoping is NOT duplicated here — it
 // remains ScopeRateLimit's commerce-configured domain (per (org,project,service)).
+//
+// # Permissionless enso-gateway/v1 protocol
+//
+// Beside the config plane, /v1/gateway carries the versioned enso-gateway/v1
+// federation protocol for permissionless inference gateways (HIP-1350 #15):
+// self-signed gateway/worker announcements (Ed25519, hex(public key) = ID),
+// quotes bound to the SHA-256 of the inference request body, a stateless
+// scheduling plan, quote-bound execution, signed execution receipts and billing
+// reconciliation. The protocol operations (protocol, announce, worker, quote,
+// schedule, receipt/verify, directory) are public and authenticate by signature,
+// never by a validated Hanzo principal. Execute and reconcile require a
+// validated principal because they buy/settle inference.
+//
+// There is NO second OpenAI-compatible surface and NO second fee authority:
+// execute buys the completion through the canonical in-process model API
+// (client/ai → apps/ai plane op → hanzo.ai/ai → provider/family rows →
+// sdk/meter), so usage lands once in the existing ledger and the signed receipt
+// reports the amount the model API actually billed. A community gateway is
+// reached through the existing Provider + ModelRoute rows; when every
+// Hanzo-operated gateway is disabled, its announcement expires out of the
+// directory and scheduling returns only community candidates.
 package gateway

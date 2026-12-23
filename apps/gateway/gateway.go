@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"hanzo.ai/cloud/apps/gateway/edge"
+	"hanzo.ai/cloud/apps/gateway/protocol"
 	"hanzo.ai/cloud/sdk"
 	"hanzo.ai/cloud/sdk/audit"
 	"hanzo.ai/cloud/sdk/principal"
@@ -29,6 +31,15 @@ type state struct {
 	// trail is the audit trail a SuperAdmin's change to a cap — an org's org_cap or
 	// the platform's org_rpm — is recorded on before it is made (audited).
 	trail *audit.Recorder
+	// registry is the signed gateway/worker directory for the enso-gateway/v1
+	// protocol. Public protocol ops read and write it without a validated
+	// principal — identity is self-certifying Ed25519 signatures.
+	registry *Registry
+	// signingKey is this gateway's Ed25519 private key, used to sign quotes and
+	// receipts. Nil means the gateway cannot issue quotes (announce-only mode).
+	signingKey ed25519.PrivateKey
+	// executions is the idempotency and reconciliation record of executed quotes.
+	executions *ExecutionStore
 }
 
 // ops binds the mounted Service so each op can be a method value — the only bound
@@ -39,11 +50,12 @@ type ops struct{ s *cloud.Service[state] }
 // is the host's, one per process (host.EdgePolicy), not a Base dep, so this constructs the Service value directly
 // via cloud.NewBase rather than cloud.Use.
 func Use(app cloud.Router, deps cloud.Deps) error {
-	return mount(app, deps, host.EdgePolicy(cloud.LoadConfig()), host.Traffic())
+	return mount(app, deps, host.EdgePolicy(cloud.LoadConfig()), host.Traffic(), loadSigningKey())
 }
 
-// mount is Use over a policy store and a traffic sensor already in hand.
-func mount(app cloud.Router, deps cloud.Deps, store *edge.Store, traffic *edge.Traffic) error {
+// mount is Use over a policy store and a traffic sensor already in hand. signingKey
+// may be nil, in which case the gateway serves the directory but cannot issue quotes.
+func mount(app cloud.Router, deps cloud.Deps, store *edge.Store, traffic *edge.Traffic, signingKey ed25519.PrivateKey) error {
 	if app == nil {
 		return errors.New("gateway: nil app")
 	}
@@ -52,7 +64,10 @@ func mount(app cloud.Router, deps cloud.Deps, store *edge.Store, traffic *edge.T
 	}
 	s := &cloud.Service[state]{
 		Base:  cloud.NewBase(deps, "gateway"),
-		State: state{store: store, traffic: traffic, trail: deps.Audit},
+		State: state{
+			store: store, traffic: traffic, trail: deps.Audit,
+			registry: NewRegistry(), signingKey: signingKey, executions: NewExecutionStore(),
+		},
 	}
 
 	routes(app, s)
@@ -79,6 +94,47 @@ func routes(app cloud.Router, s *cloud.Service[state]) {
 	g.Get("/traffic", o.traffic,
 		zip.WithOperationID("gatewayTraffic"),
 		zip.WithSummary("Report who is calling this org's API right now"),
+		zip.WithTags("gateway"))
+
+	// Permissionless enso-gateway/v1 protocol surface. These ops do NOT call
+	// principal.Acting: identity is established by verifying the Ed25519
+	// signature embedded in each message against the sender's self-certifying
+	// public-key ID. No Hanzo-controlled principal is required.
+	g.Get("/protocol", o.protocol,
+		zip.WithOperationID("gatewayProtocol"),
+		zip.WithSummary("Return the enso-gateway protocol version and capabilities"),
+		zip.WithTags("gateway"))
+	g.Post("/announce", o.announce,
+		zip.WithOperationID("gatewayAnnounce"),
+		zip.WithSummary("Register a signed gateway announcement in the directory"),
+		zip.WithTags("gateway"))
+	g.Post("/worker", o.registerWorker,
+		zip.WithOperationID("gatewayRegisterWorker"),
+		zip.WithSummary("Register a signed worker record bound to a gateway"),
+		zip.WithTags("gateway"))
+	g.Post("/quote", o.quote,
+		zip.WithOperationID("gatewayQuote"),
+		zip.WithSummary("Request a signed inference quote bound to a request hash"),
+		zip.WithTags("gateway"))
+	g.Post("/schedule", o.schedule,
+		zip.WithOperationID("gatewaySchedule"),
+		zip.WithSummary("Return a stateless ordered execution plan for a model"),
+		zip.WithTags("gateway"))
+	g.Post("/execute", o.execute,
+		zip.WithOperationID("gatewayExecute"),
+		zip.WithSummary("Execute a signed quote against the canonical metered model API"),
+		zip.WithTags("gateway"))
+	g.Post("/reconcile", o.reconcile,
+		zip.WithOperationID("gatewayReconcile"),
+		zip.WithSummary("Reconcile a signed execution receipt against recorded billing"),
+		zip.WithTags("gateway"))
+	g.Post("/receipt/verify", o.verifyReceipt,
+		zip.WithOperationID("gatewayVerifyReceipt"),
+		zip.WithSummary("Verify a signed execution receipt against its bound quote"),
+		zip.WithTags("gateway"))
+	g.Get("/directory", o.directory,
+		zip.WithOperationID("gatewayDirectory"),
+		zip.WithSummary("List live gateway announcements and workers"),
 		zip.WithTags("gateway"))
 }
 
@@ -403,3 +459,174 @@ func (o ops) traffic(ctx context.Context, _ *cloud.Unit) (*edge.TrafficView, err
 	v := o.s.State.traffic.View(tgt, o.s.State.store.Mode(tgt), time.Now())
 	return &v, nil
 }
+
+// --- enso-gateway/v1 protocol ops (permissionless, self-authenticating) ---
+
+// protocolInfo is the output of the /v1/gateway/protocol op.
+type protocolInfo struct {
+	Version      string   `json:"version"`
+	Signature    string   `json:"signature_algorithm"`
+	Capabilities []string `json:"capabilities"`
+}
+
+// protocol returns the enso-gateway protocol version and capabilities. Public:
+// no validated principal required.
+func (o ops) protocol(ctx context.Context, _ *cloud.Unit) (*protocolInfo, error) {
+	return &protocolInfo{
+		Version:      protocol.ProtocolVersion,
+		Signature:    protocol.SignatureAlgorithm,
+		Capabilities: []string{"announce", "worker", "quote", "receipt-verify", "directory"},
+	}, nil
+}
+
+// announceIn is the input of /v1/gateway/announce: a signed GatewayAnnouncement.
+type announceIn struct {
+	*protocol.GatewayAnnouncement
+}
+
+// announce registers a signed gateway announcement in the directory. Public:
+// identity is the Ed25519 signature verified against GatewayID, not a validated
+// principal. Re-announcing with the same GatewayID replaces the previous entry.
+func (o ops) announce(ctx context.Context, in *announceIn) (*cloud.Unit, error) {
+	if in == nil || in.GatewayAnnouncement == nil {
+		return nil, zip.ErrBadRequest("missing gateway announcement")
+	}
+	if err := o.s.State.registry.Announce(in.GatewayAnnouncement); err != nil {
+		return nil, zip.ErrBadRequest(err.Error())
+	}
+	return &cloud.Unit{}, nil
+}
+
+// registerWorkerIn is the input of /v1/gateway/worker: a signed WorkerRecord plus
+// the gateway ID it binds to (taken from the record itself).
+type registerWorkerIn struct {
+	*protocol.WorkerRecord
+}
+
+// registerWorker registers a signed worker record bound to its gateway. Public:
+// identity is the Ed25519 signature verified against WorkerID.
+func (o ops) registerWorker(ctx context.Context, in *registerWorkerIn) (*cloud.Unit, error) {
+	if in == nil || in.WorkerRecord == nil {
+		return nil, zip.ErrBadRequest("missing worker record")
+	}
+	if err := o.s.State.registry.RegisterWorker(in.WorkerRecord, in.WorkerRecord.GatewayID); err != nil {
+		return nil, zip.ErrBadRequest(err.Error())
+	}
+	return &cloud.Unit{}, nil
+}
+
+// quoteIn is the input of /v1/gateway/quote.
+type quoteIn struct {
+	GatewayID string `json:"gateway_id"`
+	Model     string `json:"model"`
+	MaxTokens int    `json:"max_tokens"`
+	Price     int64  `json:"price,omitempty"` // nano-USD per 1M tokens; 0 = use the gateway's list price
+	// Request is the OpenAI-compatible request body this quote is bound to.
+	// The signed quote covers SHA-256(Request), so it cannot be replayed for
+	// a different prompt.
+	Request json.RawMessage `json:"request"`
+}
+
+// quoteOut is the output of /v1/gateway/quote: a signed InferenceQuote.
+type quoteOut struct {
+	Quote *protocol.InferenceQuote `json:"quote"`
+}
+
+// quote returns a signed inference quote bound to the SHA-256 of the inference
+// request body in Request. Public: no validated principal required. The gateway
+// signs with its own key; if the gateway has no signing key it cannot issue
+// quotes.
+func (o ops) quote(ctx context.Context, in *quoteIn) (*quoteOut, error) {
+	if o.s.State.signingKey == nil {
+		return nil, zip.Errorf(503, "this gateway cannot issue quotes: no signing key")
+	}
+	if in == nil || len(in.Request) == 0 {
+		return nil, zip.ErrBadRequest("request is required: a quote must be bound to a request body")
+	}
+	maxTokens := in.MaxTokens
+	if maxTokens <= 0 {
+		if m, ok := requestMaxTokens(in.Request); ok && m > 0 {
+			maxTokens = m
+		}
+	}
+	if maxTokens <= 0 {
+		return nil, zip.ErrBadRequest("max_tokens is required on the quote (or in the request)")
+	}
+	model := in.Model
+	if model == "" {
+		var fields struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(in.Request, &fields) == nil {
+			model = fields.Model
+		}
+	}
+	if model == "" {
+		return nil, zip.ErrBadRequest("model is required")
+	}
+	q, err := o.s.State.registry.Quote(protocol.QuoteRequest{
+		GatewayID:   in.GatewayID,
+		Model:       model,
+		MaxTokens:   maxTokens,
+		RequestBody: in.Request,
+		Price:       in.Price,
+	}, 300, o.s.State.signingKey)
+	if err != nil {
+		return nil, zip.ErrBadRequest(err.Error())
+	}
+	return &quoteOut{Quote: q}, nil
+}
+
+// verifyReceiptIn is the input of /v1/gateway/receipt/verify.
+type verifyReceiptIn struct {
+	Receipt    *protocol.ExecutionReceipt `json:"receipt"`
+	Quote      *protocol.InferenceQuote   `json:"quote"`
+	RequestHash []byte                    `json:"request_hash"`
+}
+
+// verifyReceiptOut is the output of /v1/gateway/receipt/verify.
+type verifyReceiptOut struct {
+	Valid   bool   `json:"valid"`
+	Reason  string `json:"reason,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Total   int    `json:"total_tokens,omitempty"`
+	CostUSD int64  `json:"cost_usd_nano,omitempty"`
+}
+
+// verifyReceipt checks a signed execution receipt against its bound quote and
+// request hash. Public: verifies the Ed25519 signature, quote/request hash
+// binding, and quote expiry. Returns valid=false with a reason on failure.
+func (o ops) verifyReceipt(ctx context.Context, in *verifyReceiptIn) (*verifyReceiptOut, error) {
+	if in == nil || in.Receipt == nil || in.Quote == nil {
+		return &verifyReceiptOut{Valid: false, Reason: "missing receipt or quote"}, nil
+	}
+	if err := VerifyReceipt(in.Receipt, in.Quote, in.RequestHash); err != nil {
+		return &verifyReceiptOut{Valid: false, Reason: err.Error()}, nil
+	}
+	if err := in.Quote.Verify(in.RequestHash); err != nil {
+		return &verifyReceiptOut{Valid: false, Reason: err.Error()}, nil
+	}
+	return &verifyReceiptOut{
+		Valid:   true,
+		Model:   in.Receipt.Model,
+		Total:   in.Receipt.TotalTokens,
+		CostUSD: in.Receipt.CostUSD,
+	}, nil
+}
+
+// directoryOut is the output of /v1/gateway/directory.
+type directoryOut struct {
+	Gateways []*protocol.GatewayAnnouncement `json:"gateways"`
+	Workers  []*protocol.WorkerRecord        `json:"workers"`
+}
+
+// directory returns the live directory of signed gateway announcements and
+// workers. Public: no validated principal required.
+func (o ops) directory(ctx context.Context, _ *cloud.Unit) (*directoryOut, error) {
+	return &directoryOut{
+		Gateways: o.s.State.registry.ListGateways(),
+		Workers:  o.s.State.registry.AllWorkers(),
+	}, nil
+}
+
+

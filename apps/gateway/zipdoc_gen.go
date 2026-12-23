@@ -25,6 +25,16 @@ func init() {
 			"Policy.window_sec":    "WindowSec is the window PerIPRPM is counted over, in seconds. SuperAdmin-only.",
 		},
 	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway GET /v1/gateway/directory", zip.Doc{
+		Description: "Returns the live directory of signed gateway announcements and\nworkers. Public: no validated principal required.",
+		Fields: map[string]string{
+			"GatewayAnnouncement.prices": "nano-USD per 1M tokens",
+			"WorkerRecord.capacity":      "max concurrent requests",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway GET /v1/gateway/protocol", zip.Doc{
+		Description: "Returns the enso-gateway protocol version and capabilities. Public:\nno validated principal required.",
+	})
 	zip.Describe("hanzo.ai/cloud/apps/gateway GET /v1/gateway/traffic", zip.Doc{
 		Description: "Reports who is calling this organization's API right now: the request\ncount for the last minute split by AGENCY LANE — agent, human, bot, unknown —\nand the busiest callers behind it, each with its request count, its\nauthentication-failure count, how many distinct paths it touched, and any\nverdict currently held against it.\n\nThe lane split is the answer to the question a generic bot filter cannot\nanswer: which of this traffic is the customer's own automation and which is\nsomebody working through a list. It is computed from credentials we issued, not\nfrom the client's self-description, so a scraper cannot move itself into the\nagent lane by editing a header.\n\nA validated caller appears as a FINGERPRINT — a one-way, per-process digest. It\nis stable enough to recognise the same caller across a minute and cannot be\nturned back into a key, so this report is safe to read, screenshot and paste.\n\nIt also reports what the sensor's own ceilings are doing (strain, tracked,\nceiling, refused) and how many screens the scorer did not answer (unscored), so\na control that has stopped measuring or a judge that has stopped answering is a\nnumber here rather than a quiet day.\n\nScoped to the caller's own validated organization. A SuperAdmin may inspect a\nspecific tenant with ?org=<slug>, or the lane that has no tenant — every caller\nthe identity boundary could not validate — with an empty ?org=.",
 		Fields: map[string]string{
@@ -49,6 +59,66 @@ func init() {
 			"TrafficView.tracked":      "Tracked is how many callers this scope holds state for right now, and\nCeiling is the most it may hold. Tracked == Ceiling is the fact a bound\nthat binds cannot hide.",
 			"TrafficView.unscored":     "Unscored is how many of those screens got NO answer — the scorer was absent,\nstuck, slow, erroring or silent. An unanswered screen allows ordinary\ntraffic, so this is the number that separates \"a quiet day\" from \"the judge\nstopped answering and nothing said so\".",
 			"TrafficView.window_sec":   "WindowSec is the span the counts cover, in seconds.",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/announce", zip.Doc{
+		Description: "Registers a signed gateway announcement in the directory. Public:\nidentity is the Ed25519 signature verified against GatewayID, not a validated\nprincipal. Re-announcing with the same GatewayID replaces the previous entry.",
+		Fields: map[string]string{
+			"GatewayAnnouncement.prices": "nano-USD per 1M tokens",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/execute", zip.Doc{
+		Description: "Fulfils a signed inference quote against the canonical metered model\nAPI. Requires a validated principal (a payer) because the call is billed to\nthat principal through the existing ledger.\n\nEnforced before any provider is reached:\n  - quote signature, expiry, and RequestHash binding to Request;\n  - the quote belongs to THIS gateway (a gateway cannot fulfil another's quote);\n  - the request's completion ceiling does not exceed Quote.MaxTokens.\n\nIdempotent: the same quote (or Idempotency-Key) replays the recorded response\nand receipt without a second provider call or a second debit. A provider\nfailure returns the model API's non-2xx status without a receipt so the client\ncan fail over to the next candidate with a fresh quote.",
+		Fields: map[string]string{
+			"ExecutionReceipt.cost_usd_nano": "nano-USD, from the signed quote price",
+			"ExecutionReceipt.output_hash":   "SHA-256 of the response body",
+			"ExecutionReceipt.quote_hash":    "SHA-256 of the signed quote (signature included)",
+			"ExecutionReceipt.request_hash":  "SHA-256 of the request body",
+			"InferenceQuote.price":           "nano-USD per 1M tokens",
+			"executeIn.idempotency_key":      "IdempotencyKey deduplicates execution across retries; the\nIdempotency-Key header is used when this is empty.",
+			"executeIn.request":              "Request is the OpenAI-compatible chat completion body the quote was\nbound to. Its SHA-256 must equal Quote.RequestHash.",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/quote", zip.Doc{
+		Description: "Returns a signed inference quote bound to the SHA-256 of the inference\nrequest body in Request. Public: no validated principal required. The gateway\nsigns with its own key; if the gateway has no signing key it cannot issue\nquotes.",
+		Fields: map[string]string{
+			"InferenceQuote.price": "nano-USD per 1M tokens",
+			"quoteIn.price":        "nano-USD per 1M tokens; 0 = use the gateway's list price",
+			"quoteIn.request":      "Request is the OpenAI-compatible request body this quote is bound to.\nThe signed quote covers SHA-256(Request), so it cannot be replayed for\na different prompt.",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/receipt/verify", zip.Doc{
+		Description: "Checks a signed execution receipt against its bound quote and\nrequest hash. Public: verifies the Ed25519 signature, quote/request hash\nbinding, and quote expiry. Returns valid=false with a reason on failure.",
+		Fields: map[string]string{
+			"ExecutionReceipt.cost_usd_nano": "nano-USD, from the signed quote price",
+			"ExecutionReceipt.output_hash":   "SHA-256 of the response body",
+			"ExecutionReceipt.quote_hash":    "SHA-256 of the signed quote (signature included)",
+			"ExecutionReceipt.request_hash":  "SHA-256 of the request body",
+			"InferenceQuote.price":           "nano-USD per 1M tokens",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/reconcile", zip.Doc{
+		Description: "Matches a signed execution receipt against the amount this gateway\nrecorded as billed by the model API for that quote. Requires a validated\nprincipal and only reconciles the caller's own executions. Returns\nmatched=false with a reason on any mismatch (bad signature, wrong quote,\ntampered cost, unknown execution).",
+		Fields: map[string]string{
+			"ExecutionReceipt.cost_usd_nano": "nano-USD, from the signed quote price",
+			"ExecutionReceipt.output_hash":   "SHA-256 of the response body",
+			"ExecutionReceipt.quote_hash":    "SHA-256 of the signed quote (signature included)",
+			"ExecutionReceipt.request_hash":  "SHA-256 of the request body",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/schedule", zip.Doc{
+		Description: "Returns a stateless execution plan for a model from the live signed\ndirectory. Public: no validated principal required. A model-specific cache\nmiss is answered from the live registry on every call, so an expired\nadvertisement disappears immediately without waiting for the whole directory\nto empty.",
+		Fields: map[string]string{
+			"Candidate.ID":        "WorkerID or GatewayID",
+			"Candidate.Kind":      "\"worker\" or \"gateway\"",
+			"Candidate.Price":     "nano-USD per 1M tokens",
+			"scheduleIn.strategy": "lowest_cost | lowest_ttft | failover_resilient",
+		},
+	})
+	zip.Describe("hanzo.ai/cloud/apps/gateway POST /v1/gateway/worker", zip.Doc{
+		Description: "Registers a signed worker record bound to its gateway. Public:\nidentity is the Ed25519 signature verified against WorkerID.",
+		Fields: map[string]string{
+			"WorkerRecord.capacity": "max concurrent requests",
 		},
 	})
 	zip.Describe("hanzo.ai/cloud/apps/gateway PUT /v1/gateway/config", zip.Doc{

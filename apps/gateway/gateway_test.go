@@ -40,7 +40,7 @@ func mountApp(t *testing.T) (*zip.App, *edge.Store) {
 	t.Cleanup(func() { _ = trail.Close() })
 	app := zip.New(zip.Config{})
 	compose(app)
-	if err := mount(app, cloud.Deps{Audit: trail}, st, nil); err != nil {
+	if err := mount(app, cloud.Deps{Audit: trail}, st, nil, nil); err != nil {
 		t.Fatalf("Use:  %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
@@ -340,7 +340,7 @@ func TestSuperAdmin_ReadsTheLaneWithNoTenant(t *testing.T) {
 	tr := edge.NewTraffic()
 	app := zip.New(zip.Config{})
 	compose(app)
-	if err := mount(app, cloud.Deps{}, st, tr); err != nil {
+	if err := mount(app, cloud.Deps{}, st, tr, nil); err != nil {
 		t.Fatalf("Use:  %v", err)
 	}
 
@@ -390,7 +390,7 @@ func TestOrgAdmin_CannotReadTheLaneWithNoTenant(t *testing.T) {
 	tr := edge.NewTraffic()
 	app := zip.New(zip.Config{})
 	compose(app)
-	if err := mount(app, cloud.Deps{}, st, tr); err != nil {
+	if err := mount(app, cloud.Deps{}, st, tr, nil); err != nil {
 		t.Fatalf("Use:  %v", err)
 	}
 	tr.Observe(edge.Signal{Org: "", Presented: "junk", IP: "203.0.113.9", Path: "/v1/models", Class: edge.CredAnonymous}, time.Now())
@@ -465,7 +465,7 @@ func TestAnAPIKey_CannotSetTheOrgsPolicy(t *testing.T) {
 				return c.Continue()
 			}))
 			compose(app)
-			if err := mount(app, cloud.Deps{}, st, nil); err != nil {
+			if err := mount(app, cloud.Deps{}, st, nil, nil); err != nil {
 				t.Fatalf("Use: %v", err)
 			}
 			hdr := map[string]string{"X-User-Id": "acme/alice", "X-Org-Id": "acme", "Authorization": "Bearer sk-acme-alice"}
@@ -596,7 +596,7 @@ func TestARaisedCapIsAudited(t *testing.T) {
 	t.Cleanup(func() { _ = st2.Close() })
 	bare := zip.New(zip.Config{})
 	compose(bare)
-	if err := mount(bare, cloud.Deps{}, st2, nil); err != nil {
+	if err := mount(bare, cloud.Deps{}, st2, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if code, _ := call(t, bare, http.MethodPut, "/v1/gateway/config?org=acme", `{"org_cap":100000}`, superAdmin("admin")); code != http.StatusServiceUnavailable {
@@ -651,7 +651,7 @@ func TestAMovedDefaultCapIsAudited(t *testing.T) {
 	t.Cleanup(func() { _ = st2.Close() })
 	bare := zip.New(zip.Config{})
 	compose(bare)
-	if err := mount(bare, cloud.Deps{}, st2, nil); err != nil {
+	if err := mount(bare, cloud.Deps{}, st2, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, body := range []string{`{"org_rpm":70000}`, `{"per_ip_rpm":100,"org_rpm":70000}`} {

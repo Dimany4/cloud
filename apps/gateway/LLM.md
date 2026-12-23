@@ -289,3 +289,42 @@ lists, `?category=` and `?metric=` narrow each run's measures,
 `?view=summary` drops what only a harness reads, and `?limit=` with `?cursor=`
 walk the listing in its order, 100 to a page when the query names no limit
 (`total` counts every match, and the last page carries no `next`). apps/research/listing.go is the whole of it.
+
+## Permissionless enso-gateway/v1 protocol (`/v1/gateway/*`)
+
+HIP-1350 #15. The gateway app also carries the versioned federation protocol
+for permissionless inference gateways. Every message is self-authenticating
+(Ed25519 over canonical JSON; `hex(public key)` is the ID), so the public ops
+never call `principal.Acting`:
+
+- `GET /v1/gateway/protocol` — version + capabilities.
+- `POST /v1/gateway/announce` — signed `GatewayAnnouncement` (endpoint, models,
+  prices, expiry). Re-announcing with the same key replaces the row; ownership
+  can never be taken over because the key IS the ID.
+- `POST /v1/gateway/worker` — signed `WorkerRecord` bound to a gateway.
+- `POST /v1/gateway/quote` — signed `InferenceQuote` bound to `SHA-256(request)`
+  (the inference body, not the envelope), with an expiry and a `max_tokens`
+  ceiling.
+- `POST /v1/gateway/schedule` — stateless plan: candidates ordered by price then
+  ID (`lowest_cost`, `lowest_ttft`, `failover_resilient`). Expired announcements
+  drop out immediately on a model-specific miss; no cache to go stale.
+- `POST /v1/gateway/receipt/verify` — verify a signed `ExecutionReceipt`
+  (quote hash + request hash binding + quote expiry).
+- `GET /v1/gateway/directory` — live announcements and workers.
+
+`POST /v1/gateway/execute` and `POST /v1/gateway/reconcile` require a validated
+principal: they buy and settle inference. Execute enforces signature, expiry,
+request-hash binding, that the quote belongs to this gateway, and the quote's
+`max_tokens` ceiling before calling the canonical in-process model API
+(`client/ai.AIChat` → apps/ai plane → `hanzo.ai/ai` provider/family rows →
+`sdk/meter`). Same quote or `Idempotency-Key` replays the recorded response and
+receipt with no second provider call or debit; a different body on the same key
+is 409. A provider refusal returns the non-2xx status with NO receipt so the
+client fails over to the next candidate with a FRESH quote. Reconcile matches
+the receipt's cost/usage against what the model API billed for that quote, only
+for the caller's org.
+
+No second `/v1` OpenAI surface and no second fee authority: a community gateway
+is reached through existing Provider + ModelRoute rows; when every Hanzo gateway
+is disabled its announcement expires and scheduling returns only community
+candidates.

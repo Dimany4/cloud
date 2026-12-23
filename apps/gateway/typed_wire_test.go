@@ -80,8 +80,8 @@ func TestEveryRouteIsTypedOrNamed(t *testing.T) {
 			len(typed), len(untypedByDesign), got, want)
 	}
 	// The MEASURED partition, so the prose cannot drift from the binary.
-	if len(served) != 3 || len(typed) != 3 {
-		t.Errorf("served = %d (want 3), typed = %d (want 3)", len(served), len(typed))
+	if len(served) != 12 || len(typed) != 12 {
+		t.Errorf("served = %d (want 12), typed = %d (want 12)", len(served), len(typed))
 	}
 }
 
