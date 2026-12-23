@@ -185,7 +185,7 @@ var brands = map[string]Info{
 		// booking page to the visitor, and hanzo.ai/careers the careers mailbox.
 		Sales: "enterprise@hanzo.ai", Careers: "careers@hanzo.ai", Intro: "https://cal.hanzo.ai/hanzo/intro", CRM: "crm.hanzo.ai",
 		// hanzo.ai/legal/terms and /legal/privacy, and commerce's invoice PDF.
-		Postal: "1 Ferry Building, San Francisco, CA 94105, USA",
+		Postal: "San Francisco, CA, USA",
 		Agent:  "https://hanzoskills.com/hanzo.md", Wallet: true, Guide: "https://hanzo.ai/agents",
 		Docs: "https://docs.hanzo.ai", Reference: "https://docs.hanzo.ai/docs/openapi", Status: "https://status.hanzo.ai",
 		Login: "hanzo auth login", Pay: "https://hanzo.ai/pay", MCP: "mcp.hanzo.ai"},
