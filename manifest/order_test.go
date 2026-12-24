@@ -67,7 +67,7 @@ var frozen = []string{
 	// resolve by mount order, and the /v1 remainder (the OpenAI-compatible
 	// surface) must land on ai. zen's row is deliberately shadowed on the light
 	// host (see its apps.go comment).
-	"translate", "library", "studio", "reward", "triage", "ai", "plugins",
+	"translate", "library", "studio", "reward", "triage", "ai", "plugins", "governance",
 }
 
 // TestAppsOrderMatchesFrozen proves the source's mount order is byte-identical to

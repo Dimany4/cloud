@@ -1,6 +1,6 @@
 {
-  "paths": 2355,
-  "operations": 3244,
+  "paths": 2366,
+  "operations": 3257,
   "products": {
     "account": 11,
     "ad": 7,
@@ -59,6 +59,7 @@
     "function": 11,
     "gateway": 3,
     "git": 52,
+    "governance": 11,
     "graph": 20,
     "guide": 24,
     "help": 4,
@@ -87,7 +88,7 @@
     "openapi": 17,
     "patent": 12,
     "patrol": 29,
-    "platform": 44,
+    "platform": 46,
     "plugins": 4,
     "pref": 2,
     "principal": 10,

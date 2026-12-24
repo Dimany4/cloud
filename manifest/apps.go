@@ -749,4 +749,9 @@ var Apps = []App{
 	// here is what gives plugin/zen a grant to install the Claim on, without
 	// re-making the routing claim that Coresident exists to remove.
 	{Name: "plugins", Prefixes: []string{"/v1/admin/plugins"}, Embedded: true},
+	// Governance: org-scoped DAOs over allowlisted noncritical parameters, with
+	// Ed25519 member signatures, quorum, timelock and bounded emergency pauses.
+	// Lazy: state lives in the canonical hanzo-sql/SQLite store and is opened on
+	// the first governance request. No treasury custody or live treasury writes.
+	{Name: "governance", Prefixes: []string{"/v1/governance"}, Embedded: true},
 }

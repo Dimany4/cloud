@@ -3651,6 +3651,57 @@
    "doc": "Sets the org's code workspace up for the caller and answers it:\nthe namespace, made when the org has none, and the caller's forge account and\nseat there. Idempotent. The estate's namespace is answered from the closed\ntable and nobody is enrolled in it. A seat is a person's: an API key or an\napplication is refused, and a SuperAdmin acting in another org reads the\nworkspace as it is and makes nothing."
   }
  ],
+ "governance": [
+  {
+   "id": "get_governance_dao",
+   "doc": "Returns the caller org's DAO rules, immutable member set, current\nparameters and record-chain head. The org is taken only from the validated\nprincipal, never from a request field.",
+   "read": true
+  },
+  {
+   "id": "get_governance_params",
+   "doc": "Returns the current allowlisted noncritical parameter values and\nthe record-chain head for the caller org's DAO.",
+   "read": true
+  },
+  {
+   "id": "get_governance_proposals",
+   "doc": "Returns every proposal in the caller org's DAO in id order,\neach with its live tally and lifecycle state.",
+   "read": true
+  },
+  {
+   "id": "get_governance_proposals_by_id",
+   "doc": "Returns one proposal with its live tally and lifecycle state.\nThe proposal id comes from the path and is always resolved inside the caller\norg's own DAO.",
+   "read": true
+  },
+  {
+   "id": "get_governance_records",
+   "doc": "Returns the caller org's append-only hash-chained records from\ngenesis to head. Every record carries the signed evidence needed by Replay;\nthe chain contains no other org's data.",
+   "read": true
+  },
+  {
+   "id": "post_governance_emergency",
+   "doc": "Records a bounded pause of execution for one non-executed\nproposal, signed by at least EmergencyThreshold distinct DAO members over\nthe canonical emergency intent. The expiry must be in the future and within\nEmergencyMaxSecs; overlapping active pauses are rejected. A pause never\nchanges rules, membership or parameters, never extends the timelock and\nexpires automatically, after which a fresh certificate is required."
+  },
+  {
+   "id": "post_governance_genesis",
+   "doc": "Records the caller org's one-time DAO founding document. It\nrequires valid Ed25519 signatures from every founding member over the\ncanonical genesis digest binding org, rules, members, weights and initial\nparameters. Membership, weights and rules are immutable afterwards; an\nexisting DAO can never be replaced, and org-admin flags grant no authority."
+  },
+  {
+   "id": "post_governance_proposals",
+   "doc": "Opens a proposal to change one allowlisted noncritical\nparameter. The proposer must be a genesis member and sign the canonical\nintent, including the observed PrevValue and a unique nonce. Unknown kinds,\nunlisted parameters, out-of-bounds values, stale prevValue, duplicate nonces\nand non-member signatures are rejected."
+  },
+  {
+   "id": "post_governance_proposals_by_id_execute",
+   "doc": "Applies a queued proposal's parameter change after its\ntimelock has elapsed, rechecking outcome, bounds, staleness and any active\nemergency pause. It is a permissionless keeper call for a validated org\nprincipal and rejects double execution. It never touches treasury custody."
+  },
+  {
+   "id": "post_governance_proposals_by_id_queue",
+   "doc": "Starts the mandatory timelock for a proposal whose voting\nwindow has ended and whose recorded votes pass quorum and threshold. It is a\npermissionless keeper call for a validated org principal: it cannot change\nvotes, rules or the outcome, and rejects early, defeated or stale proposals."
+  },
+  {
+   "id": "post_governance_proposals_by_id_votes",
+   "doc": "Records one immutable signed vote from a DAO member on an open\nproposal. Votes are accepted only in [createdAt, votingEndsAt); each member\nmay vote once; the signature binds org, DAO, proposal id, proposal digest,\nvoter and choice, so votes cannot be replayed across proposals or DAOs."
+  }
+ ],
  "graph": [
   {
    "id": "graphAnswer",

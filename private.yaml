@@ -14293,6 +14293,10 @@ components:
         created:
           format: int64
           type: integer
+        displayName:
+          description: DisplayName is the flow's latest version display name when
+            populated on list views.
+          type: string
         externalId:
           type: string
         folderId:
@@ -40396,6 +40400,407 @@ components:
           type: boolean
         owner:
           description: Owner is the forge namespace.
+          type: string
+      type: object
+    governance.DAOView:
+      properties:
+        createdAt:
+          description: CreatedAt is the Unix second at which genesis was recorded.
+          format: int64
+          type: integer
+        genesisHash:
+          description: |-
+            GenesisHash is the SHA-256 hex digest of the canonical founding document
+            and the root of the DAO's identity for signatures and records.
+          type: string
+        headHash:
+          description: |-
+            HeadHash is the hash of the latest record, or the zero hash before any
+            record exists.
+          type: string
+        members:
+          description: Members are the immutable founding members and weights.
+          items:
+            $ref: '#/components/schemas/governance.Member'
+          type: array
+        org:
+          description: Org is the validated caller organization (never taken from
+            a request field).
+          type: string
+        params:
+          $ref: '#/components/schemas/governance.Params'
+          description: Params are the current allowlisted parameter values.
+        recordCount:
+          description: RecordCount is the number of hash-chained governance records.
+          format: int64
+          type: integer
+        rules:
+          $ref: '#/components/schemas/governance.Rules'
+          description: Rules are the immutable rules fixed at genesis.
+        updatedAt:
+          description: UpdatedAt is the Unix second of the latest record in the chain.
+          format: int64
+          type: integer
+      type: object
+    governance.EmergencyIn:
+      properties:
+        expiresAt:
+          description: |-
+            ExpiresAt is the Unix second at which the pause automatically expires.
+            It must be after the current time and at most EmergencyMaxSecs ahead.
+          format: int64
+          type: integer
+        proposalId:
+          description: ProposalID is the non-executed proposal whose execution should
+            pause.
+          type: string
+        signatures:
+          description: |-
+            Signatures are distinct member signatures over the emergency intent. At
+            least EmergencyThreshold valid signatures are required; any malformed,
+            duplicate or non-member signature rejects the whole request.
+          items:
+            $ref: '#/components/schemas/governance.Signature'
+          type: array
+      type: object
+    governance.EmergencyView:
+      properties:
+        createdAt:
+          description: CreatedAt is when the pause certificate was recorded.
+          format: int64
+          type: integer
+        expiresAt:
+          description: ExpiresAt is when the pause expires automatically.
+          format: int64
+          type: integer
+        proposalId:
+          description: ProposalID is the paused proposal.
+          type: string
+        signers:
+          description: Signers are the distinct member IDs that signed the certificate.
+          items:
+            type: string
+          type: array
+      type: object
+    governance.GenesisIn:
+      properties:
+        initialParams:
+          $ref: '#/components/schemas/governance.Params'
+          description: |-
+            InitialParams are the starting values for the three allowlisted
+            noncritical parameters, each within its documented bounds.
+        members:
+          description: |-
+            Members are the founding members (3..64) with unique IDs, unique Ed25519
+            public keys and weights in 1..1000000. Each member must sign genesis.
+          items:
+            $ref: '#/components/schemas/governance.Member'
+          type: array
+        rules:
+          $ref: '#/components/schemas/governance.Rules'
+          description: Rules are the immutable voting and timing rules for the DAO.
+        signatures:
+          description: |-
+            Signatures must contain exactly one valid signature per founding member,
+            with no duplicates, unknown signers or missing members.
+          items:
+            $ref: '#/components/schemas/governance.Signature'
+          type: array
+      type: object
+    governance.Member:
+      properties:
+        id:
+          description: |-
+            ID is the member identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$.
+            It is unique within the DAO and is what signatures name.
+          type: string
+        publicKey:
+          description: |-
+            PublicKey is the base64-standard Ed25519 public key (exactly 32 bytes)
+            used to verify every proposal, vote and emergency signature by this member.
+          type: string
+        weight:
+          description: |-
+            Weight is this member's immutable voting weight (1..1000000). Weights are
+            fixed at genesis and cannot be delegated, borrowed or changed.
+          format: int64
+          type: integer
+      type: object
+    governance.Params:
+      properties:
+        feeBps:
+          description: FeeBps is the protocol fee parameter in basis points (0..10000).
+          format: int64
+          type: integer
+        routingWindowSecs:
+          description: RoutingWindowSecs is the routing window parameter in seconds
+            (1..86400).
+          format: int64
+          type: integer
+        verifierMinScoreBps:
+          description: |-
+            VerifierMinScoreBps is the verifier minimum score in basis points
+            (0..10000).
+          format: int64
+          type: integer
+      type: object
+    governance.ParamsView:
+      properties:
+        genesisHash:
+          description: GenesisHash identifies the DAO these parameters belong to.
+          type: string
+        headHash:
+          description: HeadHash is the hash of the latest governance record.
+          type: string
+        params:
+          $ref: '#/components/schemas/governance.Params'
+          description: Params are the current allowlisted noncritical parameter values.
+        updatedAt:
+          description: UpdatedAt is the Unix second of the latest governance record.
+          format: int64
+          type: integer
+      type: object
+    governance.ProposalIn:
+      properties:
+        kind:
+          description: |-
+            Kind must be "param". Treasury, membership, rule and other kinds are not
+            supported in v1 and are rejected fail-closed.
+          type: string
+        newValue:
+          description: |-
+            NewValue is the proposed value within the parameter's fixed bounds and
+            must differ from PrevValue.
+          format: int64
+          type: integer
+        nonce:
+          description: |-
+            Nonce is a proposer-chosen unique value matching
+            ^[A-Za-z0-9][A-Za-z0-9._:-]{7,63}$; it prevents replaying one signed
+            intent into multiple proposals.
+          type: string
+        param:
+          description: Param is one of feeBps, routingWindowSecs or verifierMinScoreBps.
+          type: string
+        prevValue:
+          description: |-
+            PrevValue is the parameter value the proposer observed and signed. It
+            must equal the current value at creation; execution also rechecks it.
+          format: int64
+          type: integer
+        proposer:
+          description: Proposer is the signing member's ID.
+          type: string
+        signature:
+          description: |-
+            Signature is the proposer's base64 Ed25519 signature over the canonical
+            proposal intent digest.
+          type: string
+      type: object
+    governance.ProposalListView:
+      properties:
+        proposals:
+          description: Proposals are all proposals of the caller org's DAO.
+          items:
+            $ref: '#/components/schemas/governance.ProposalView'
+          type: array
+      type: object
+    governance.ProposalView:
+      properties:
+        abstainWeight:
+          description: AbstainWeight is the total weight of recorded abstain votes.
+          format: int64
+          type: integer
+        activePauseUntil:
+          description: |-
+            ActivePauseUntil is the latest active emergency pause expiry for this
+            proposal, or 0 when no pause is active at the time of the response.
+          format: int64
+          type: integer
+        againstWeight:
+          description: AgainstWeight is the total weight of recorded against votes.
+          format: int64
+          type: integer
+        createdAt:
+          description: CreatedAt is the Unix second the proposal was recorded.
+          format: int64
+          type: integer
+        daoGenesisHash:
+          description: DAOGenesisHash binds the proposal to its DAO genesis document.
+          type: string
+        digest:
+          description: Digest is the SHA-256 binding digest of the proposal, signed
+            by votes.
+          type: string
+        eta:
+          description: Eta is the earliest execution time after queueing, or 0 before
+            queueing.
+          format: int64
+          type: integer
+        executedAt:
+          description: ExecutedAt is when the parameter change executed, or 0 until
+            execution.
+          format: int64
+          type: integer
+        forWeight:
+          description: ForWeight is the total weight of recorded for votes.
+          format: int64
+          type: integer
+        id:
+          description: ID is the sequential proposal id (p-1, p-2, ...).
+          type: string
+        kind:
+          description: Kind is the proposal kind, always "param" in v1.
+          type: string
+        newValue:
+          description: NewValue is the proposed parameter value.
+          format: int64
+          type: integer
+        nonce:
+          description: Nonce is the proposer's unique signed nonce.
+          type: string
+        param:
+          description: Param is the allowlisted parameter name.
+          type: string
+        passed:
+          description: Passed reports quorumReached AND thresholdReached at the current
+            tally.
+          type: boolean
+        prevValue:
+          description: PrevValue is the parameter value bound at proposal creation.
+          format: int64
+          type: integer
+        proposer:
+          description: Proposer is the member ID that signed the proposal.
+          type: string
+        queuedAt:
+          description: QueuedAt is when the proposal was queued, or 0 before queueing.
+          format: int64
+          type: integer
+        quorumReached:
+          description: QuorumReached reports whether (for+abstain) meets QuorumBps.
+          type: boolean
+        status:
+          description: Status is "open", "queued" or "executed".
+          type: string
+        thresholdReached:
+          description: ThresholdReached reports whether for meets ThresholdBps of
+            for+against.
+          type: boolean
+        votingEndsAt:
+          description: VotingEndsAt is the exclusive end of the voting window.
+          format: int64
+          type: integer
+      type: object
+    governance.RecordView:
+      properties:
+        at:
+          description: At is the Unix second recorded for the event; times are non-decreasing.
+          format: int64
+          type: integer
+        hash:
+          description: Hash is the SHA-256 hex digest of the canonical record envelope.
+          type: string
+        kind:
+          description: Kind is genesis, proposal, vote, queue, execute or emergency.
+          type: string
+        payload:
+          description: Payload is the canonical JSON event body.
+        prevHash:
+          description: |-
+            PrevHash is the previous record hash, or 64 zero hex characters for
+            record 1.
+          type: string
+        seq:
+          description: Seq is the one-based record sequence number.
+          format: int64
+          type: integer
+      type: object
+    governance.RecordsView:
+      properties:
+        genesisHash:
+          description: GenesisHash identifies the DAO that produced these records.
+          type: string
+        headHash:
+          description: HeadHash is the hash of the last record, or the zero hash when
+            empty.
+          type: string
+        records:
+          description: Records are ordered by increasing Seq starting at 1.
+          items:
+            $ref: '#/components/schemas/governance.RecordView'
+          type: array
+      type: object
+    governance.Rules:
+      properties:
+        emergencyMaxSecs:
+          description: |-
+            EmergencyMaxSecs bounds the lifetime of one emergency pause in seconds
+            (1..604800). An emergency certificate can never extend a timelock or
+            change a parameter.
+          format: int64
+          type: integer
+        emergencyThreshold:
+          description: |-
+            EmergencyThreshold is the number of distinct DAO members that must sign
+            an emergency pause certificate (at least 2 and at most the member count).
+          format: int64
+          type: integer
+        quorumBps:
+          description: |-
+            QuorumBps is the minimum share of total voting weight that must cast for
+            or abstain, in basis points (1..10000). Against votes do not count toward
+            quorum, matching OpenZeppelin Governor's for+abstain quorum rule.
+          format: int64
+          type: integer
+        thresholdBps:
+          description: |-
+            ThresholdBps is the minimum share of for/(for+against) weight that must
+            vote for, in basis points (1..10000). Abstain votes do not count in the
+            threshold denominator.
+          format: int64
+          type: integer
+        timelockSecs:
+          description: |-
+            TimelockSecs is the mandatory delay between queueing a passed proposal
+            and executing it in seconds (1..2592000).
+          format: int64
+          type: integer
+        votingPeriodSecs:
+          description: |-
+            VotingPeriodSecs is the length of the voting window in seconds
+            (1..2592000). Votes are accepted in [createdAt, votingEndsAt).
+          format: int64
+          type: integer
+      type: object
+    governance.Signature:
+      properties:
+        signature:
+          description: Value is the base64-standard Ed25519 signature (exactly 64
+            bytes).
+          type: string
+        signer:
+          description: Signer is the member ID whose public key must verify Value.
+          type: string
+      type: object
+    governance.VoteIn:
+      properties:
+        choice:
+          description: Choice is "for", "against" or "abstain".
+          type: string
+        id:
+          description: |-
+            ID is the proposal id from the PATH. zip binds the path last, so the URL
+            addresses the proposal whatever a body might claim.
+          type: string
+        signature:
+          description: |-
+            Signature is the voter's base64 Ed25519 signature over the canonical vote
+            intent digest, binding org, DAO, proposal id, proposal digest, voter and
+            choice.
+          type: string
+        voter:
+          description: Voter is the signing member's ID.
           type: string
       type: object
     graph.graphAnswerIn:
@@ -69114,6 +69519,65 @@ components:
             Value is the plaintext, and it is WRITE-ONLY once the entry is secret: a
             sealed value reads back as "", and sending "" again KEEPS what is sealed
             rather than wiping it. Only a non-empty value seals a new one.
+          type: string
+      type: object
+    platform.PlatformSettings:
+      properties:
+        buildNamespace:
+          description: |-
+            BuildNamespace is the isolated Kubernetes namespace where BuildKit Jobs
+            run. Empty defaults to "hanzo-build".
+          type: string
+        disableForgeRunners:
+          description: |-
+            DisableForgeRunners refuses all Factory/Forge runner launches when true,
+            regardless of RunnerPairs.
+          type: boolean
+        runnerImage:
+          description: |-
+            RunnerImage is the pinned container image for ephemeral CI runner Jobs.
+            Must target an owned registry host and namespace.
+          type: string
+        runnerNamespace:
+          description: |-
+            RunnerNamespace is the Kubernetes namespace where ephemeral CI runner Jobs
+            run. Empty auto-detects: "hanzo-ci" inside a Kubernetes cluster
+            (KUBERNETES_SERVICE_HOST present), or local mode outside a cluster.
+          type: string
+        runnerPairs:
+          description: |-
+            RunnerPairs lists the Factory `<iam-org>:<namespace>` pairs admitted for
+            ephemeral Forge/Factory runners. Empty uses the canonical Hanzo estate
+            defaults; a non-empty list replaces the defaults.
+          items:
+            type: string
+          type: array
+        sitesHost:
+          description: |-
+            SitesHost is the apex domain for deployed app hostnames (<slug>.<sitesHost>).
+            Empty defaults to "hanzo.app".
+          type: string
+      type: object
+    platform.PlatformSettingsView:
+      properties:
+        mode:
+          description: |-
+            Mode reports the auto-detected execution mode: "cluster" when running in
+            Kubernetes (KUBERNETES_SERVICE_HOST present), or "local" outside a cluster.
+          type: string
+        saved:
+          description: |-
+            Saved is false when nothing is persisted in platform_settings and the
+            zero-env defaults are in force.
+          type: boolean
+        settings:
+          $ref: '#/components/schemas/platform.PlatformSettings'
+          description: Settings are the effective platform settings currently in force.
+        updatedAt:
+          description: UpdatedAt is when settings were last saved, RFC 3339 UTC.
+          type: string
+        updatedBy:
+          description: UpdatedBy is the SuperAdmin subject that last saved settings.
           type: string
       type: object
     platform.Project:
@@ -99423,6 +99887,74 @@ paths:
       tags:
       - network
       x-app: network
+      x-tool: true
+  /v1/admin/platform/settings:
+    get:
+      description: |-
+        Reads the live platform control-plane settings managed by admin.hanzo.ai:
+        runner namespace, Factory runner org:namespace pairings, runner image, build
+        namespace, and sites apex host, together with the auto-detected execution
+        mode (`cluster` or `local`). `saved` is false when no override is persisted
+        in hanzo-sql and the zero-env defaults are in force.
+
+        SuperAdmin only (`owner == "admin"`, person credential, never an app token).
+      operationId: get_platform_settings
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/platform.PlatformSettingsView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: 'Reads the live platform control-plane settings managed by admin.hanzo.ai:
+        runner namespace, Factory runner org:namespace pairings, runner image, build
+        namespace, and sites apex host, together with the auto-detected execution
+        mode (`cluster` or `local`).'
+      tags:
+      - platform
+      x-app: platform
+      x-tool: true
+    put:
+      description: |-
+        Replaces the live platform control-plane settings in hanzo-sql (or embedded
+        SQLite locally) and answers the effective settings now in force. Empty fields
+        fall back to zero-env out-of-box defaults; non-empty fields override them
+        live across replicas with no restart or environment variable changes.
+
+        SuperAdmin only (`owner == "admin"`, person credential, never an app token).
+        Every change is recorded on the tamper-evident audit trail (`platform.settings.set`)
+        with before/after snapshots before taking effect.
+      operationId: set_platform_settings
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/platform.PlatformSettings'
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/platform.PlatformSettingsView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Replaces the live platform control-plane settings in hanzo-sql (or
+        embedded SQLite locally) and answers the effective settings now in force.
+      tags:
+      - platform
+      x-app: platform
       x-tool: true
   /v1/admin/plugins:
     get:
@@ -154975,6 +155507,361 @@ paths:
       tags:
       - git
       x-app: git
+      x-public: true
+      x-tool: true
+  /v1/governance/dao:
+    get:
+      description: |-
+        Returns the caller org's DAO rules, immutable member set, current
+        parameters and record-chain head. The org is taken only from the validated
+        principal, never from a request field.
+      operationId: get_governance_dao
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.DAOView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Returns the caller org's DAO rules, immutable member set, current parameters
+        and record-chain head.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/emergency:
+    post:
+      description: |-
+        Records a bounded pause of execution for one non-executed
+        proposal, signed by at least EmergencyThreshold distinct DAO members over
+        the canonical emergency intent. The expiry must be in the future and within
+        EmergencyMaxSecs; overlapping active pauses are rejected. A pause never
+        changes rules, membership or parameters, never extends the timelock and
+        expires automatically, after which a fresh certificate is required.
+      operationId: post_governance_emergency
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/governance.EmergencyIn'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.EmergencyView'
+          description: created
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Records a bounded pause of execution for one non-executed proposal,
+        signed by at least EmergencyThreshold distinct DAO members over the canonical
+        emergency intent.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/genesis:
+    post:
+      description: |-
+        Records the caller org's one-time DAO founding document. It
+        requires valid Ed25519 signatures from every founding member over the
+        canonical genesis digest binding org, rules, members, weights and initial
+        parameters. Membership, weights and rules are immutable afterwards; an
+        existing DAO can never be replaced, and org-admin flags grant no authority.
+      operationId: post_governance_genesis
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/governance.GenesisIn'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.DAOView'
+          description: created
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Records the caller org's one-time DAO founding document.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/params:
+    get:
+      description: |-
+        Returns the current allowlisted noncritical parameter values and
+        the record-chain head for the caller org's DAO.
+      operationId: get_governance_params
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ParamsView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Returns the current allowlisted noncritical parameter values and the
+        record-chain head for the caller org's DAO.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/proposals:
+    get:
+      description: |-
+        Returns every proposal in the caller org's DAO in id order,
+        each with its live tally and lifecycle state.
+      operationId: get_governance_proposals
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalListView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Returns every proposal in the caller org's DAO in id order, each with
+        its live tally and lifecycle state.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+    post:
+      description: |-
+        Opens a proposal to change one allowlisted noncritical
+        parameter. The proposer must be a genesis member and sign the canonical
+        intent, including the observed PrevValue and a unique nonce. Unknown kinds,
+        unlisted parameters, out-of-bounds values, stale prevValue, duplicate nonces
+        and non-member signatures are rejected.
+      operationId: post_governance_proposals
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/governance.ProposalIn'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalView'
+          description: created
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Opens a proposal to change one allowlisted noncritical parameter.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/proposals/{id}:
+    get:
+      description: |-
+        Returns one proposal with its live tally and lifecycle state.
+        The proposal id comes from the path and is always resolved inside the caller
+        org's own DAO.
+      operationId: get_governance_proposals_by_id
+      parameters:
+      - description: ID is the proposal id (for example p-1) from the PATH.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Returns one proposal with its live tally and lifecycle state.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/proposals/{id}/execute:
+    post:
+      description: |-
+        Applies a queued proposal's parameter change after its
+        timelock has elapsed, rechecking outcome, bounds, staleness and any active
+        emergency pause. It is a permissionless keeper call for a validated org
+        principal and rejects double execution. It never touches treasury custody.
+      operationId: post_governance_proposals_by_id_execute
+      parameters:
+      - description: ID is the proposal id (for example p-1) from the PATH.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Applies a queued proposal's parameter change after its timelock has
+        elapsed, rechecking outcome, bounds, staleness and any active emergency pause.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/proposals/{id}/queue:
+    post:
+      description: |-
+        Starts the mandatory timelock for a proposal whose voting
+        window has ended and whose recorded votes pass quorum and threshold. It is a
+        permissionless keeper call for a validated org principal: it cannot change
+        votes, rules or the outcome, and rejects early, defeated or stale proposals.
+      operationId: post_governance_proposals_by_id_queue
+      parameters:
+      - description: ID is the proposal id (for example p-1) from the PATH.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Starts the mandatory timelock for a proposal whose voting window has
+        ended and whose recorded votes pass quorum and threshold.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/proposals/{id}/votes:
+    post:
+      description: |-
+        Records one immutable signed vote from a DAO member on an open
+        proposal. Votes are accepted only in [createdAt, votingEndsAt); each member
+        may vote once; the signature binds org, DAO, proposal id, proposal digest,
+        voter and choice, so votes cannot be replayed across proposals or DAOs.
+      operationId: post_governance_proposals_by_id_votes
+      parameters:
+      - description: |-
+          ID is the proposal id from the PATH. zip binds the path last, so the URL
+          addresses the proposal whatever a body might claim.
+        in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/governance.VoteIn'
+        required: true
+      responses:
+        "201":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.ProposalView'
+          description: created
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Records one immutable signed vote from a DAO member on an open proposal.
+      tags:
+      - governance
+      x-app: governance
+      x-public: true
+      x-tool: true
+  /v1/governance/records:
+    get:
+      description: |-
+        Returns the caller org's append-only hash-chained records from
+        genesis to head. Every record carries the signed evidence needed by Replay;
+        the chain contains no other org's data.
+      operationId: get_governance_records
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/governance.RecordsView'
+          description: ok
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/problem-details'
+          description: refused
+      summary: Returns the caller org's append-only hash-chained records from genesis
+        to head.
+      tags:
+      - governance
+      x-app: governance
       x-public: true
       x-tool: true
   /v1/graph:
@@ -219815,6 +220702,9 @@ tags:
 - description: 'Package git is Git hosting for your org: create repos, clone, push,
     and see what they cost.'
   name: git
+- description: Package governance is the canonical per-org governance surface for
+    HIP-1352.
+  name: governance
 - description: 'Package graph is one organization''s entities and the relations between
     them, held as assertions: somebody, at some moment, from some evidence, asserted
     that this thing stands in that relation to that other thing.'

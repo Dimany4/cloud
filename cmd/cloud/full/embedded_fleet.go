@@ -45,6 +45,7 @@ import (
 	"hanzo.ai/cloud/apps/framework"
 	"hanzo.ai/cloud/apps/functions"
 	"hanzo.ai/cloud/apps/gateway"
+	"hanzo.ai/cloud/apps/governance"
 	"hanzo.ai/cloud/apps/graph"
 	"hanzo.ai/cloud/apps/guide"
 	"hanzo.ai/cloud/apps/help"
@@ -741,6 +742,12 @@ var fleetPlugins = []cloud.Plugin{
 		Name:  "plugins",
 		Price: cloud.Free,
 		Root:  plugin.Use,
+	},
+	{
+		Name:     "governance",
+		Price:    cloud.Free,
+		Use:      governance.Use,
+		Shutdown: governance.Shutdown,
 	},
 }
 

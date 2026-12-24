@@ -979,6 +979,21 @@
    "post_git_workspace"
   ]
  },
+ "governance": {
+  "ops": [
+   "get_governance_dao",
+   "get_governance_params",
+   "get_governance_proposals",
+   "get_governance_proposals_by_id",
+   "get_governance_records",
+   "post_governance_emergency",
+   "post_governance_genesis",
+   "post_governance_proposals",
+   "post_governance_proposals_by_id_execute",
+   "post_governance_proposals_by_id_queue",
+   "post_governance_proposals_by_id_votes"
+  ]
+ },
  "graph": {
   "ops": [
    "graphAnswer",
