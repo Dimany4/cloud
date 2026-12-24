@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	cloudzt "hanzo.ai/cloud/sdk/zt"
 )
 
 func generateMLDSA65Bundle(t *testing.T, dnsNames []string) (dir, certPath, keyPath, caPath string) {
@@ -223,5 +225,84 @@ func TestTLSConfigPurePQMLKEMHandshakeAndRejectClassical(t *testing.T) {
 	if c, err := tls.Dial("tcp", ln3.Addr().String(), dialCfg); err == nil {
 		c.Close()
 		t.Fatal("expected hybrid X25519MLKEM768-only server to be rejected fail-closed")
+	}
+}
+
+func TestTLSConfig_DefaultPQTLSPathFallback(t *testing.T) {
+	dir, certPath, keyPath, caPath := generateMLDSA65Bundle(t, []string{"localhost", "pubsub.hanzo.svc"})
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(dir))
+	t.Setenv(envZAPRequirePQ, "")
+	t.Setenv(envZAPTLSCert, "")
+	t.Setenv(envZAPTLSKey, "")
+	t.Setenv(envZAPTLSCA, "")
+	t.Setenv(envPQTLSDIR, "")
+
+	cliCfg, err := TLSConfig("tls://pubsub.hanzo.svc:4222")
+	if err != nil {
+		t.Fatalf("TLSConfig zero-env DefaultPQTLSPath fallback: %v", err)
+	}
+	if cliCfg == nil || len(cliCfg.Certificates) != 1 || cliCfg.RootCAs == nil {
+		t.Fatalf("expected full Pure-PQ mTLS config from DefaultPQTLSPath, got %+v", cliCfg)
+	}
+
+	// Prove full Pure-PQ MLKEM1024 mTLS handshake succeeds with zero TLS env vars.
+	srvCert, err := tls.LoadX509KeyPair(certPath, keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(caPEM)
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates:     []tls.Certificate{srvCert},
+		ClientCAs:        caPool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		MaxVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.MLKEM1024},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer c.Close()
+		done <- c.(*tls.Conn).Handshake()
+	}()
+
+	dialCfg := cliCfg.Clone()
+	dialCfg.ServerName = "pubsub.hanzo.svc"
+	conn, err := tls.Dial("tcp", ln.Addr().String(), dialCfg)
+	if err != nil {
+		t.Fatalf("zero-env PQ TLS dial failed: %v", err)
+	}
+	st := conn.ConnectionState()
+	conn.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("server handshake: %v", err)
+	}
+	if st.Version != tls.VersionTLS13 || !IsPQCurve(st.CurveID) {
+		t.Fatalf("expected TLS 1.3 + MLKEM1024, got version=%x curve=%v", st.Version, st.CurveID)
+	}
+
+	// Partial keypair in DefaultPQTLSPath MUST fail closed.
+	partialDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialDir, "tls.crt"), []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(partialDir))
+	if _, err := TLSConfig("tls://pubsub.hanzo.svc:4222"); err == nil {
+		t.Fatal("expected partial keypair in DefaultPQTLSPath to fail closed")
 	}
 }

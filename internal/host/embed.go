@@ -144,6 +144,7 @@ func MountEmbedded(plugins []cloud.Plugin, opts EmbeddedOptions) (*EmbeddedHandl
 		ReadBufferSize: readBuf,
 		BodyLimit:      cfg.BodyLimit,
 		MCP:            zip.MCPConfig{Disabled: true},
+		OpenAPI:        zip.OpenAPIConfig{Disabled: true},
 		ErrorHandler:   cloud.ErrorHandler,
 		ServerHeader:   cfg.Brand,
 	})
@@ -229,6 +230,7 @@ func MountEmbedded(plugins []cloud.Plugin, opts EmbeddedOptions) (*EmbeddedHandl
 		ReadBufferSize: readBuf,
 		BodyLimit:      cfg.BodyLimit,
 		MCP:            zip.MCPConfig{Source: cloud.CallerTools(source)},
+		OpenAPI:        zip.OpenAPIConfig{Disabled: true},
 		ErrorHandler:   cloud.ErrorHandler,
 		ServerHeader:   cfg.Brand,
 	})

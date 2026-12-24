@@ -3,7 +3,11 @@ package platform
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"net"
 	"net/http"
@@ -233,4 +237,34 @@ func TestReconcileGitHubReclaimsASpentRunner(t *testing.T) {
 			t.Fatalf("the next reconcile started no runner under %s: %v", spent, err)
 		}
 	})
+}
+
+func TestGithubAppCachesClientAcrossTicks(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	t.Setenv("GITHUB_APP_ID", "12345")
+	t.Setenv("GITHUB_APP_PRIVATE_KEY", string(pemBytes))
+	t.Setenv("GITHUB_API_URL", "https://api.github.com")
+
+	c1, b1, err := githubApp()
+	if err != nil || c1 == nil || b1 != "https://api.github.com" {
+		t.Fatalf("first githubApp(): client=%v base=%q err=%v", c1, b1, err)
+	}
+	c2, b2, err := githubApp()
+	if err != nil || c2 != c1 || b2 != b1 {
+		t.Fatalf("expected cached *http.Client reuse across ticks: c1=%p c2=%p err=%v", c1, c2, err)
+	}
+
+	// Changing GITHUB_API_URL must rebuild cleanly.
+	t.Setenv("GITHUB_API_URL", "https://ghe.example.test/api/v3")
+	c3, b3, err := githubApp()
+	if err != nil || c3 == nil || c3 == c1 || b3 != "https://ghe.example.test/api/v3" {
+		t.Fatalf("expected fresh client on env change: c1=%p c3=%p base=%q err=%v", c1, c3, b3, err)
+	}
 }

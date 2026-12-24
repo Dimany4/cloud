@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 	"zap-proto.io/zip"
@@ -42,10 +43,12 @@ const (
 // newPlaneZAPServer constructs the ZAP server for addr.
 //
 //   - Unix sockets delegate to zip.NewZAPServer unchanged (preserving SocketMode).
-//   - TCP without HANZO_ZAP_TLS_* delegates to zip.NewZAPServer (preserving
-//     loopback local dev and fail-closed non-loopback plaintext refusal).
-//   - TCP with HANZO_ZAP_TLS_{CERT,KEY,CA} serves unconditional Pure-PQ mTLS 1.3
-//     (ML-KEM-1024 + FIPS 204 ML-DSA) with ALPN dispatch:
+//   - TCP without HANZO_ZAP_TLS_*, HANZO_PQ_TLS_DIR, or canonical
+//     /etc/hanzo/pq-zap-tls delegates to zip.NewZAPServer (preserving loopback
+//     local dev and fail-closed non-loopback plaintext refusal).
+//   - TCP with resolved Pure-PQ credentials (HANZO_ZAP_TLS_{CERT,KEY,CA},
+//     HANZO_PQ_TLS_DIR, or fabric.DefaultPQTLSPath) serves unconditional
+//     Pure-PQ mTLS 1.3 (ML-KEM-1024 + FIPS 204 ML-DSA) with ALPN dispatch:
 //   - ALPN "zap-stream/1" → zap-proto.io/go/transport multiplexed HTTP-over-ZAP
 //   - empty ALPN ""       → legacy zap-proto.io/http server (zero breakage)
 func newPlaneZAPServer(addr string, h fasthttp.RequestHandler) zip.Server {
@@ -56,7 +59,21 @@ func newPlaneZAPServer(addr string, h fasthttp.RequestHandler) zip.Server {
 	keyVal := strings.TrimSpace(os.Getenv(envZAPTLSKey))
 	caVal := strings.TrimSpace(os.Getenv(envZAPTLSCA))
 	if certVal == "" && keyVal == "" && caVal == "" {
-		return zip.NewZAPServer(addr, h)
+		// Delegate to fabric.ResolvePQTLSFiles (the canonical resolver backing
+		// sdk/zt.ResolvePQTLSFiles) so HANZO_PQ_TLS_DIR and fabric.DefaultPQTLSPath
+		// (/etc/hanzo/pq-zap-tls) are auto-loaded with zero env vars.
+		resolved, err := fabric.ResolvePQTLSFiles(fabric.PQTLSFiles{})
+		if err != nil {
+			return &alpnZAPServer{
+				addr:       addr,
+				handler:    h,
+				resolveErr: fmt.Errorf("plane: resolve ZAP Pure-PQ mTLS bundle for %q: %w", addr, err),
+			}
+		}
+		if resolved.CertFile == "" && resolved.KeyFile == "" && resolved.CAFile == "" {
+			return zip.NewZAPServer(addr, h)
+		}
+		certVal, keyVal, caVal = resolved.CertFile, resolved.KeyFile, resolved.CAFile
 	}
 	return &alpnZAPServer{
 		addr:    addr,
@@ -68,11 +85,12 @@ func newPlaneZAPServer(addr string, h fasthttp.RequestHandler) zip.Server {
 }
 
 type alpnZAPServer struct {
-	addr    string
-	handler fasthttp.RequestHandler
-	certVal string
-	keyVal  string
-	caVal   string
+	addr       string
+	handler    fasthttp.RequestHandler
+	certVal    string
+	keyVal     string
+	caVal      string
+	resolveErr error
 
 	mu       sync.Mutex
 	ln       net.Listener
@@ -83,6 +101,9 @@ type alpnZAPServer struct {
 }
 
 func (s *alpnZAPServer) ListenAndServe() error {
+	if s.resolveErr != nil {
+		return s.resolveErr
+	}
 	tlsCfg, err := loadPurePQServerTLSConfig(s.addr, s.certVal, s.keyVal, s.caVal)
 	if err != nil {
 		return err

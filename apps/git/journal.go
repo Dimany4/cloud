@@ -296,6 +296,10 @@ func workflows(ctx context.Context, repo Repository, commit string) ([]document,
 // never run automatically, whoever pushed it, on that commit or any after it; it
 // runs again once a change to it arrives through git. The route refuses CI paths
 // to anyone but an org admin, and this holds whether or not that refusal does.
+type batchLastToucher interface {
+	LastTouch(ctx context.Context, rev Revision, paths []string) (map[string]Change, error)
+}
+
 func unfiled(ctx context.Context, repo Repository, commit string, docs []document) ([]document, error) {
 	if len(docs) == 0 {
 		return docs, nil
@@ -303,6 +307,24 @@ func unfiled(ctx context.Context, repo Repository, commit string, docs []documen
 	rev, _, err := repo.Resolve(ctx, commit)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", shortSHA(commit), err)
+	}
+	if batch, ok := repo.(batchLastToucher); ok {
+		paths := make([]string, len(docs))
+		for i, d := range docs {
+			paths[i] = d.name
+		}
+		lastByPath, err := batch.LastTouch(ctx, rev, paths)
+		if err != nil {
+			return nil, err
+		}
+		out := docs[:0:0]
+		for _, d := range docs {
+			if last, found := lastByPath[d.name]; found && last.AuthorName == pushAuthor.Name && last.AuthorEmail == pushAuthor.Email {
+				continue
+			}
+			out = append(out, d)
+		}
+		return out, nil
 	}
 	out := docs[:0:0]
 	for _, d := range docs {

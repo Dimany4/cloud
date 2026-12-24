@@ -34,6 +34,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bradleyfalzon/ghinstallation/v2"
@@ -191,14 +192,34 @@ func reconcileGitHub(s *cloud.Service[state], ctx context.Context, ns string, fr
 	}
 }
 
+var githubAppCache struct {
+	mu     sync.Mutex
+	id     string
+	key    string
+	base   string
+	client *http.Client
+}
+
 // githubApp is a client signing each request as the GitHub App, from the App
 // credentials the deployment already carries, and the API it addresses. The
-// client is nil on a deployment with no App.
+// client is nil on a deployment with no App. The underlying AppsTransport is
+// cached across ticks so the RSA key is parsed once and its signed App JWT is
+// reused across 30s drain passes instead of re-parsed and re-signed every pass.
 func githubApp() (*http.Client, string, error) {
 	id, key := env.Or("GITHUB_APP_ID", ""), env.Or("GITHUB_APP_PRIVATE_KEY", "")
 	if id == "" || key == "" {
 		return nil, "", nil
 	}
+	base := strings.TrimRight(env.Or("GITHUB_API_URL", "https://api.github.com"), "/")
+
+	githubAppCache.mu.Lock()
+	if githubAppCache.client != nil && githubAppCache.id == id && githubAppCache.key == key && githubAppCache.base == base {
+		hc := githubAppCache.client
+		githubAppCache.mu.Unlock()
+		return hc, base, nil
+	}
+	githubAppCache.mu.Unlock()
+
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return nil, "", fmt.Errorf("GITHUB_APP_ID must be numeric: %w", err)
@@ -207,9 +228,16 @@ func githubApp() (*http.Client, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("load github app key: %w", err)
 	}
-	base := strings.TrimRight(env.Or("GITHUB_API_URL", "https://api.github.com"), "/")
 	tr.BaseURL = base
-	return &http.Client{Transport: tr, Timeout: 30 * time.Second}, base, nil
+	hc := &http.Client{Transport: tr, Timeout: 30 * time.Second}
+
+	githubAppCache.mu.Lock()
+	githubAppCache.id = id
+	githubAppCache.key = key
+	githubAppCache.base = base
+	githubAppCache.client = hc
+	githubAppCache.mu.Unlock()
+	return hc, base, nil
 }
 
 // hook is one attempt at delivering an App webhook, as GitHub records it.
@@ -311,17 +339,20 @@ func hooks(ctx context.Context, hc *http.Client, base, status string, since time
 		if err != nil {
 			return since, fmt.Errorf("github deliveries: %w", err)
 		}
-		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-		resp.Body.Close()
-		if err != nil {
-			return since, fmt.Errorf("github deliveries: %w", err)
-		}
 		if resp.StatusCode != http.StatusOK {
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			resp.Body.Close()
+			if rerr != nil {
+				return since, fmt.Errorf("github deliveries: %w", rerr)
+			}
 			return since, fmt.Errorf("github deliveries: %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		}
 		var list []hook
-		if err := json.Unmarshal(body, &list); err != nil {
-			return since, fmt.Errorf("github deliveries: %w", err)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list)
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		resp.Body.Close()
+		if decErr != nil {
+			return since, fmt.Errorf("github deliveries: %w", decErr)
 		}
 		for _, d := range list {
 			if d.DeliveredAt.Before(since) || !visit(d) {

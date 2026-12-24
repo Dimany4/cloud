@@ -175,7 +175,13 @@ func UseAll(app *zip.App, specs []Plugin, cfg *Config, deps Deps) error {
 				return fmt.Errorf("mount %s: %w", spec.Name, err)
 			}
 		case spec.Required:
-			def := zip.New(zip.Config{AppName: spec.Name, Logger: luxlog.Default(), DisableStartupMessage: true})
+			def := zip.New(zip.Config{
+				AppName:               spec.Name,
+				Logger:                luxlog.Default(),
+				DisableStartupMessage: true,
+				MCP:                   zip.MCPConfig{Disabled: true},
+				OpenAPI:               zip.OpenAPIConfig{Disabled: true},
+			})
 			if err := spec.Use(def, deps); err != nil {
 				return fmt.Errorf("mount %s: %w", spec.Name, err)
 			}

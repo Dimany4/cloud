@@ -20,7 +20,7 @@ import (
 	"os"
 
 	"hanzo.ai/cloud/sdk/env"
-	"path/filepath"
+	cloudzt "hanzo.ai/cloud/sdk/zt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -153,7 +153,8 @@ type PurePQZAPTransport struct {
 
 // NewPurePQZAPTransport returns a pooled Pure-PQ mTLS 1.3 ZAP RoundTripper
 // loading client credentials from FORGE_ZAP_TLS_{CERT,KEY,CA}, falling back to
-// HANZO_ZAP_TLS_{CERT,KEY,CA} and HANZO_PQ_TLS_DIR.
+// HANZO_ZAP_TLS_{CERT,KEY,CA}, HANZO_PQ_TLS_DIR, and canonical
+// /etc/hanzo/pq-zap-tls.
 func NewPurePQZAPTransport() *PurePQZAPTransport {
 	return &PurePQZAPTransport{
 		pools:        make(map[string]*zapPoolEntry),
@@ -663,29 +664,26 @@ func (z *PurePQZAPTransport) loadClientTLS(addr string) (*tls.Config, error) {
 		return z.hardenInjectedTLS(addr)
 	}
 
-	certFile := env.First(z.certEnvs...)
-	keyFile := env.First(z.keyEnvs...)
-	caFile := env.First(z.caEnvs...)
-	if dir := strings.TrimSpace(os.Getenv("HANZO_PQ_TLS_DIR")); dir != "" {
-		if certFile == "" {
-			certFile = filepath.Join(dir, "tls.crt")
-		}
-		if keyFile == "" {
-			keyFile = filepath.Join(dir, "tls.key")
-		}
-		if caFile == "" {
-			caFile = filepath.Join(dir, "ca.crt")
-		}
+	resolved, err := cloudzt.ResolvePQTLSFiles(cloudzt.PQTLSFiles{
+		CertFile:   env.First(z.certEnvs...),
+		KeyFile:    env.First(z.keyEnvs...),
+		CAFile:     env.First(z.caEnvs...),
+		ServerName: env.First("FORGE_ZAP_TLS_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME"),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: forge zap: %w", transport.ErrPurePQRequired, err)
 	}
+	certFile, keyFile, caFile := resolved.CertFile, resolved.KeyFile, resolved.CAFile
 	if certFile == "" || keyFile == "" || caFile == "" {
-		return nil, fmt.Errorf("%w: forge zap requires Pure-PQ mTLS cert, key, and CA (set %s, %s, %s, or HANZO_PQ_TLS_DIR)",
+		return nil, fmt.Errorf("%w: forge zap requires Pure-PQ mTLS cert, key, and CA (set %s, %s, %s, HANZO_PQ_TLS_DIR, or mount %s)",
 			transport.ErrPurePQRequired,
 			strings.Join(z.certEnvs, "/"),
 			strings.Join(z.keyEnvs, "/"),
-			strings.Join(z.caEnvs, "/"))
+			strings.Join(z.caEnvs, "/"),
+			cloudzt.DefaultPQTLSPath)
 	}
 
-	envServerName := env.First("FORGE_ZAP_TLS_SERVER_NAME", "HANZO_ZAP_TLS_SERVER_NAME")
+	envServerName := resolved.ServerName
 	cacheKey := addr + "|" + envServerName
 
 	now := time.Now()

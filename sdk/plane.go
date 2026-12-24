@@ -209,7 +209,12 @@ func Plane() *zip.App {
 	defer planeApp.Unlock()
 	if planeApp.app == nil {
 		BindRuntimeDir()
-		planeApp.app = zip.New(zip.Config{AppName: "plane", SocketMode: planeMode, ReadBufferSize: edge.ReadBufferSize()})
+		planeApp.app = zip.New(zip.Config{
+			AppName:        "plane",
+			SocketMode:     planeMode,
+			ReadBufferSize: edge.ReadBufferSize(),
+			OpenAPI:        zip.OpenAPIConfig{Disabled: true},
+		})
 		planeApp.app.Use(zip.H(inflight.Count))
 		planeApp.app.Use(planeIdentityMiddleware())
 	}

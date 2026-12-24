@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 
 	"hanzo.ai/cloud/sdk/env"
+	cloudzt "hanzo.ai/cloud/sdk/zt"
 	zaptransport "zap-proto.io/go/transport"
 )
 
@@ -58,9 +58,9 @@ func URLRequiresTLS(rawURL string) bool {
 //
 // It loads CA and optional client mTLS certs from HANZO_ZAP_TLS_CA,
 // HANZO_ZAP_TLS_CERT, and HANZO_ZAP_TLS_KEY (falling back to
-// HANZO_PQ_TLS_DIR/{ca.crt,tls.crt,tls.key}). Partial cert/key configuration
-// fails closed. Plaintext nats:// URLs return (nil, nil) when
-// HANZO_ZAP_REQUIRE_PQ is not true.
+// HANZO_PQ_TLS_DIR and canonical /etc/hanzo/pq-zap-tls/{ca.crt,tls.crt,tls.key}).
+// Partial cert/key configuration fails closed. Plaintext nats:// URLs return
+// (nil, nil) when HANZO_ZAP_REQUIRE_PQ is not true.
 func TLSConfig(rawURL string) (*tls.Config, error) {
 	requirePQ := env.Bool(envZAPRequirePQ, false)
 	if !URLRequiresTLS(rawURL) && !requirePQ {
@@ -111,31 +111,9 @@ func TLSConfig(rawURL string) (*tls.Config, error) {
 }
 
 func resolveTLSEnvPaths() (certFile, keyFile, caFile string, err error) {
-	certFile = strings.TrimSpace(os.Getenv(envZAPTLSCert))
-	keyFile = strings.TrimSpace(os.Getenv(envZAPTLSKey))
-	caFile = strings.TrimSpace(os.Getenv(envZAPTLSCA))
-
-	if dir := strings.TrimSpace(os.Getenv(envPQTLSDIR)); dir != "" {
-		if caFile == "" {
-			p := filepath.Join(dir, "ca.crt")
-			if _, statErr := os.Stat(p); statErr == nil {
-				caFile = p
-			}
-		}
-		if certFile == "" && keyFile == "" {
-			c := filepath.Join(dir, "tls.crt")
-			k := filepath.Join(dir, "tls.key")
-			_, cErr := os.Stat(c)
-			_, kErr := os.Stat(k)
-			if cErr == nil && kErr == nil {
-				certFile, keyFile = c, k
-			}
-		}
+	resolved, err := cloudzt.ResolvePQTLSFiles(cloudzt.PQTLSFiles{})
+	if err != nil {
+		return "", "", "", fmt.Errorf("bus pq-tls: %w", err)
 	}
-
-	if (certFile == "") != (keyFile == "") {
-		return "", "", "", fmt.Errorf("bus pq-tls: partial client keypair config (%s=%t %s=%t)",
-			envZAPTLSCert, certFile != "", envZAPTLSKey, keyFile != "")
-	}
-	return certFile, keyFile, caFile, nil
+	return resolved.CertFile, resolved.KeyFile, resolved.CAFile, nil
 }

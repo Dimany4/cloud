@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	cloudzt "hanzo.ai/cloud/sdk/zt"
 	"zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
@@ -551,11 +552,47 @@ func TestForgeClient_PurePQZAP_RejectsClassicalAndPlaintextDowngrade(t *testing.
 
 	// 5. Missing client TLS material MUST fail closed with ErrPurePQRequired.
 	setForgeZAPEnv(t, "", "", "")
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(filepath.Join(t.TempDir(), "missing")))
 	trEmpty := NewPurePQZAPTransport()
 	defer func() { _ = trEmpty.Close() }()
 	c.http = &http.Client{Timeout: 3 * time.Second, Transport: trEmpty}
 	if _, err := c.Machine().Repo(context.Background(), "hanzoai", "cloud"); !errors.Is(err, transport.ErrPurePQRequired) {
 		t.Fatalf("missing TLS material err = %v, want ErrPurePQRequired", err)
+	}
+}
+
+func TestForgeClient_DefaultPQTLSPathFallback(t *testing.T) {
+	pki := makeForgeMLDSA65PKI(t)
+	addr, cln := startPurePQZAPForgeMuxServer(t, pki, func(req *fasthttp.Request, s transport.Stream) {
+		var resp fasthttp.Response
+		resp.SetStatusCode(fasthttp.StatusOK)
+		resp.Header.SetContentType("application/json")
+		resp.SetBodyString(`{"name":"cloud","full_name":"hanzoai/cloud","default_branch":"main"}`)
+		if frame, err := zaphttp.MarshalResponse(&resp); err == nil {
+			_ = s.Send(frame)
+		}
+	})
+
+	setForgeZAPEnv(t, "", "", "")
+	t.Cleanup(cloudzt.SetDefaultPQTLSPathForTest(pki.dir))
+
+	tr := NewPurePQZAPTransport()
+	defer func() { _ = tr.Close() }()
+	c, err := New("zap+pq://"+addr, "machine-jwt")
+	if err != nil {
+		t.Fatalf("New(zap+pq://): %v", err)
+	}
+	c.http = &http.Client{Timeout: 5 * time.Second, Transport: tr}
+
+	repo, err := c.Machine().Repo(context.Background(), "hanzoai", "cloud")
+	if err != nil {
+		t.Fatalf("Repo over zero-env DefaultPQTLSPath: %v", err)
+	}
+	if repo.FullName != "hanzoai/cloud" || repo.Branch != "main" {
+		t.Fatalf("unexpected repo: %+v", repo)
+	}
+	if accepts := cln.accepts.Load(); accepts < 1 {
+		t.Fatalf("expected >=1 Pure-PQ handshake, got %d", accepts)
 	}
 }
 

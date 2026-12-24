@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/valyala/fasthttp"
+	"hanzo.ai/fabric"
 	zaptransport "zap-proto.io/go/transport"
 	zaphttp "zap-proto.io/http"
 )
@@ -366,5 +367,115 @@ func TestALPNZapStreamServer_PurePQMuxUnarySSEAndLegacyCompat(t *testing.T) {
 				t.Fatalf("server MUST reject %s client", name)
 			}
 		}
+	}
+}
+
+func TestALPNZapStreamServer_DefaultPQTLSPathFallback(t *testing.T) {
+	dir := t.TempDir()
+	caFile, srvCertFile, srvKeyFile, _, _, caPool, cliPair := genPlaneMLDSA65PKI(t, dir)
+	// Place server keypair at canonical tls.crt/tls.key alongside ca.crt.
+	certBytes, err := os.ReadFile(srvCertFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyBytes, err := os.ReadFile(srvKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tls.crt"), certBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tls.key"), keyBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = caFile
+
+	t.Setenv(envZAPTLSCert, "")
+	t.Setenv(envZAPTLSKey, "")
+	t.Setenv(envZAPTLSCA, "")
+	t.Setenv("HANZO_PQ_TLS_DIR", "")
+	t.Cleanup(fabric.SetDefaultPQTLSPathForTest(dir))
+
+	// Reserve a free loopback port, then let newPlaneZAPServer bind it.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	srv := newPlaneZAPServer(addr, func(ctx *fasthttp.RequestCtx) {
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		ctx.SetBodyString("zero-env-ok")
+	})
+	if _, ok := srv.(*alpnZAPServer); !ok {
+		t.Fatalf("expected *alpnZAPServer from DefaultPQTLSPath, got %T", srv)
+	}
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.ListenAndServe() }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	cliTLS := &tls.Config{
+		Certificates: []tls.Certificate{cliPair},
+		RootCAs:      caPool,
+		NextProtos:   []string{ZapStreamALPN},
+	}
+	var conn zaptransport.Conn
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		conn, err = zaptransport.DialStripedPurePQ("tcp", addr, cliTLS, 1)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("DialStripedPurePQ zero-env server: %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	defer conn.Close()
+
+	freq := fasthttp.AcquireRequest()
+	defer fasthttp.ReleaseRequest(freq)
+	freq.Header.SetMethod(fasthttp.MethodGet)
+	freq.SetRequestURI("/ping")
+	frame, err := zaphttp.MarshalRequest(freq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := conn.OpenStream(zapStreamMethodHTTP, frame)
+	if err != nil {
+		t.Fatalf("OpenStream: %v", err)
+	}
+	defer s.CloseSend()
+	respFrame, err := s.Recv()
+	if err != nil {
+		t.Fatalf("Recv: %v", err)
+	}
+	fresp := fasthttp.AcquireResponse()
+	defer fasthttp.ReleaseResponse(fresp)
+	if err := zaphttp.UnmarshalResponse(respFrame, fresp); err != nil {
+		t.Fatalf("UnmarshalResponse: %v", err)
+	}
+	if string(fresp.Body()) != "zero-env-ok" {
+		t.Fatalf("body = %q, want zero-env-ok", fresp.Body())
+	}
+
+	// Partial keypair in DefaultPQTLSPath MUST fail closed on ListenAndServe.
+	partialDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(partialDir, "tls.crt"), certBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fabric.SetDefaultPQTLSPathForTest(partialDir))
+	badSrv := newPlaneZAPServer("127.0.0.1:0", func(*fasthttp.RequestCtx) {})
+	if err := badSrv.ListenAndServe(); err == nil {
+		_ = badSrv.Close()
+		t.Fatal("expected partial DefaultPQTLSPath to fail closed")
+	}
+
+	// Absent DefaultPQTLSPath delegates cleanly to zip.NewZAPServer.
+	t.Cleanup(fabric.SetDefaultPQTLSPathForTest(filepath.Join(t.TempDir(), "missing")))
+	plainSrv := newPlaneZAPServer("127.0.0.1:0", func(*fasthttp.RequestCtx) {})
+	if _, isALPN := plainSrv.(*alpnZAPServer); isALPN {
+		t.Fatalf("expected zip.NewZAPServer when no TLS bundle exists, got *alpnZAPServer")
 	}
 }

@@ -61,7 +61,13 @@ func tryMountWithDeadline(spec Plugin, deps Deps, prefixes []string, deadline ti
 	ch := make(chan mountOutcome, 1)
 	var abandoned atomic.Bool
 	go func() {
-		def := zip.New(zip.Config{AppName: spec.Name, Logger: luxlog.Default(), DisableStartupMessage: true})
+		def := zip.New(zip.Config{
+			AppName:               spec.Name,
+			Logger:                luxlog.Default(),
+			DisableStartupMessage: true,
+			MCP:                   zip.MCPConfig{Disabled: true},
+			OpenAPI:               zip.OpenAPIConfig{Disabled: true},
+		})
 		if err := spec.Use(def, deps); err != nil {
 			cleanupMountApp(def)
 			ch <- mountOutcome{err: err}
